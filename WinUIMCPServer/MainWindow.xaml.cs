@@ -1,8 +1,10 @@
+using System.Collections.ObjectModel;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage;
@@ -13,6 +15,10 @@ namespace PrintQueueApp.WinUI;
 public sealed partial class MainWindow : Window
 {
     private readonly List<QueueItem> _queue = [];
+    private readonly ObservableCollection<QueueItem> _view = [];
+    private readonly StableFileTracker _stableFiles = new();
+    private readonly HashSet<string> _watchBaseline = new(StringComparer.OrdinalIgnoreCase);
+    private DispatcherTimer? _watchTimer;
     private readonly QueueUndoStack _undo = new();
     private readonly DispatcherTimer _healthTimer;
     private AppSettings _settings = new();
@@ -39,6 +45,9 @@ public sealed partial class MainWindow : Window
         PreserveOrderCheckBox.IsChecked = _settings.PreserveOrder;
         PreserveOrderCheckBox.Checked += (_, _) => SaveSettings();
         PreserveOrderCheckBox.Unchecked += (_, _) => SaveSettings();
+        ExplorerIntegrationToggle.IsChecked = _settings.ExplorerIntegrationEnabled;
+        WatchFolderToggle.IsChecked = _settings.WatchFolderEnabled;
+        QueueList.ItemsSource = _view;
         Closed += (_, _) =>
         {
             SaveSettings();
@@ -50,6 +59,16 @@ public sealed partial class MainWindow : Window
         LoadPrinters();
         _isLoadingSettings = false;
         RefreshQueue(loadWarning ?? "前回のキューを読み込みました。再送は手動で実行してください");
+        if (_settings.ExplorerIntegrationEnabled)
+        {
+            // Re-register so the menu follows the exe if the folder moved.
+            try { ShellIntegration.Apply(true); }
+            catch (Exception exception) { SetStatus($"右クリック連携を更新できませんでした: {exception.Message}"); }
+        }
+        if (_settings.WatchFolderEnabled)
+            StartWatching();
+        if (Program.StartupPaths.Count > 0)
+            AddPaths(Program.StartupPaths);
 
         _healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         _healthTimer.Tick += (_, _) => RefreshPrinterHealth();
@@ -106,7 +125,7 @@ public sealed partial class MainWindow : Window
             picker.FileTypeFilter.Add(".pdf");
             WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
             var files = await picker.PickMultipleFilesAsync();
-            AddFiles(files.Select(file => file.Path));
+            AddPaths(files.Select(file => file.Path));
         }
         catch (Exception exception) { SetStatus($"ファイル選択に失敗しました: {exception.Message}"); }
     }
@@ -123,23 +142,23 @@ public sealed partial class MainWindow : Window
         if (!eventArgs.DataView.Contains(StandardDataFormats.StorageItems)) return;
         try
         {
-            var files = (await eventArgs.DataView.GetStorageItemsAsync()).OfType<StorageFile>();
-            AddFiles(files.Select(file => file.Path));
+            var items = await eventArgs.DataView.GetStorageItemsAsync();
+            AddPaths(items.Select(item => item.Path));
         }
         catch (Exception exception) { SetStatus($"ドロップしたファイルを読み取れませんでした: {exception.Message}"); }
     }
 
-    private void AddFiles(IEnumerable<string> paths)
+    // Entry point for every intake route: picker, drop (files and folders),
+    // command-line arguments forwarded from later launches, watch folder.
+    internal void AddPaths(IEnumerable<string> paths)
     {
         if (_isSubmitting) return;
+        var intake = FileIntake.Collect(paths);
         var added = 0;
-        var ignored = 0;
         var duplicate = 0;
         var knownPaths = _queue.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var rawPath in paths)
+        foreach (var path in intake.Files)
         {
-            var path = System.IO.Path.GetFullPath(rawPath);
-            if (!QueueItem.IsSupported(path)) { ignored++; continue; }
             if (!knownPaths.Add(path)) { duplicate++; continue; }
             _queue.Add(new QueueItem(path));
             added++;
@@ -149,16 +168,167 @@ public sealed partial class MainWindow : Window
         var details = new List<string>();
         if (added > 0) details.Add($"{added}件追加");
         if (duplicate > 0) details.Add($"重複{duplicate}件を除外");
-        if (ignored > 0) details.Add($"未対応形式{ignored}件を除外");
+        if (intake.SkippedUnsupported > 0) details.Add($"未対応形式{intake.SkippedUnsupported}件を除外");
+        if (intake.SkippedMissing > 0) details.Add($"見つからない{intake.SkippedMissing}件を除外");
+        if (intake.Truncated) details.Add($"上限{FileIntake.MaxFilesPerIntake}件で打ち切り");
         RefreshQueue(details.Count == 0 ? "追加できるファイルがありません" : string.Join("、", details));
+    }
+
+    private async void OnChooseFolderClick(object sender, RoutedEventArgs eventArgs)
+    {
+        var folder = await PickFolderAsync();
+        if (folder is not null)
+            AddPaths([folder]);
+    }
+
+    private async Task<string?> PickFolderAsync()
+    {
+        try
+        {
+            var picker = new FolderPicker();
+            picker.FileTypeFilter.Add("*");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            var folder = await picker.PickSingleFolderAsync();
+            return folder?.Path;
+        }
+        catch (Exception exception)
+        {
+            SetStatus($"フォルダ選択に失敗しました: {exception.Message}");
+            return null;
+        }
+    }
+
+    private void OnExplorerIntegrationClick(object sender, RoutedEventArgs eventArgs)
+    {
+        var enabled = ExplorerIntegrationToggle.IsChecked == true;
+        try
+        {
+            ShellIntegration.Apply(enabled);
+            _settings = _settings with { ExplorerIntegrationEnabled = enabled };
+            SaveSettings();
+            SetStatus(enabled ? "右クリック・送る連携を登録しました" : "右クリック・送る連携を解除しました");
+        }
+        catch (Exception exception)
+        {
+            ExplorerIntegrationToggle.IsChecked = !enabled;
+            SetStatus($"右クリック連携を変更できませんでした: {exception.Message}");
+        }
+    }
+
+    private async void OnWatchFolderToggleClick(object sender, RoutedEventArgs eventArgs)
+    {
+        if (WatchFolderToggle.IsChecked == true)
+        {
+            if (_settings.WatchFolderPath is null)
+            {
+                var folder = await PickFolderAsync();
+                if (folder is null)
+                {
+                    WatchFolderToggle.IsChecked = false;
+                    return;
+                }
+                _settings = _settings with { WatchFolderPath = folder };
+            }
+            _settings = _settings with { WatchFolderEnabled = true };
+            SaveSettings();
+            StartWatching();
+            SetStatus($"監視フォルダを開始しました: {_settings.WatchFolderPath}");
+        }
+        else
+        {
+            _settings = _settings with { WatchFolderEnabled = false };
+            SaveSettings();
+            StopWatching();
+            SetStatus("監視フォルダを停止しました");
+        }
+    }
+
+    private async void OnChooseWatchFolderClick(object sender, RoutedEventArgs eventArgs)
+    {
+        var folder = await PickFolderAsync();
+        if (folder is null) return;
+        _settings = _settings with { WatchFolderPath = folder };
+        SaveSettings();
+        if (_settings.WatchFolderEnabled)
+            StartWatching();
+        SetStatus($"監視フォルダ: {folder}");
+    }
+
+    private void StartWatching()
+    {
+        StopWatching();
+        if (_settings.WatchFolderPath is not { } folder) return;
+        // Files already sitting there are the baseline, not new arrivals;
+        // only files dropped after watching starts are queued.
+        _watchBaseline.Clear();
+        foreach (var path in WatchFolder.Scan(folder))
+            _watchBaseline.Add(path);
+        _stableFiles.Clear();
+        _watchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _watchTimer.Tick += (_, _) => ScanWatchFolder();
+        _watchTimer.Start();
+    }
+
+    private void StopWatching()
+    {
+        _watchTimer?.Stop();
+        _watchTimer = null;
+    }
+
+    private void ScanWatchFolder()
+    {
+        if (_isSubmitting || _settings.WatchFolderPath is not { } folder) return;
+        var knownPaths = _queue.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ready = new List<string>();
+        foreach (var path in WatchFolder.Scan(folder))
+        {
+            if (_watchBaseline.Contains(path) || knownPaths.Contains(path)) continue;
+            // Wait until the copy settles (same size/mtime on two scans).
+            if (_stableFiles.Observe(path))
+                ready.Add(path);
+        }
+        if (ready.Count == 0) return;
+        foreach (var path in ready)
+        {
+            _watchBaseline.Add(path);
+            _stableFiles.Forget(path);
+        }
+        AddPaths(ready);
+    }
+
+    private void OnSearchTextChanged(object sender, TextChangedEventArgs eventArgs) => RefreshQueue();
+
+    private void OnViewOptionChanged(object sender, SelectionChangedEventArgs eventArgs)
+    {
+        if (!_isLoadingSettings)
+            RefreshQueue();
+    }
+
+    private bool IsPlainQueueView =>
+        string.IsNullOrWhiteSpace(SearchBox.Text) &&
+        StatusFilterComboBox.SelectedIndex <= 0 &&
+        SortComboBox.SelectedIndex <= 0;
+
+    private void OnDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs eventArgs)
+    {
+        if (_isSubmitting || !IsPlainQueueView) return;
+        QueueView.SyncOrder(_queue, _view.ToList());
+        RecordHistory("ドラッグで順番変更");
+        RefreshQueue("キューの順番を変更しました");
+    }
+
+    private void OnSelectAllInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs eventArgs)
+    {
+        QueueList.SelectAll();
+        eventArgs.Handled = true;
     }
 
     private void OnQueueSelectionChanged(object sender, SelectionChangedEventArgs eventArgs)
     {
         var selected = QueueList.SelectedItems.Cast<QueueItem>().ToList();
         RemoveButton.IsEnabled = !_isSubmitting && selected.Count > 0;
-        MoveUpButton.IsEnabled = !_isSubmitting && selected.Count == 1 && _queue.IndexOf(selected[0]) > 0;
-        MoveDownButton.IsEnabled = !_isSubmitting && selected.Count == 1 && _queue.IndexOf(selected[0]) < _queue.Count - 1;
+        MoveUpButton.IsEnabled = !_isSubmitting && IsPlainQueueView && selected.Count == 1 && _queue.IndexOf(selected[0]) > 0;
+        MoveDownButton.IsEnabled = !_isSubmitting && IsPlainQueueView && selected.Count == 1 && _queue.IndexOf(selected[0]) < _queue.Count - 1;
         if (!_isSubmitting) UpdateSelectionButtons();
     }
 
@@ -295,6 +465,7 @@ public sealed partial class MainWindow : Window
     private void SetControlsEnabled(bool enabled)
     {
         ChooseFilesButton.IsEnabled = enabled;
+        ChooseFolderButton.IsEnabled = enabled;
         PrinterComboBox.IsEnabled = enabled;
         RefreshPrintersButton.IsEnabled = enabled;
         PreserveOrderCheckBox.IsEnabled = enabled;
@@ -339,7 +510,10 @@ public sealed partial class MainWindow : Window
             WindowX: AppWindow.Position.X,
             WindowY: AppWindow.Position.Y,
             WindowWidth: AppWindow.Size.Width,
-            WindowHeight: AppWindow.Size.Height);
+            WindowHeight: AppWindow.Size.Height,
+            ExplorerIntegrationEnabled: _settings.ExplorerIntegrationEnabled,
+            WatchFolderEnabled: _settings.WatchFolderEnabled,
+            WatchFolderPath: _settings.WatchFolderPath);
         try { SettingsPersistence.Save(_settings); }
         catch (IOException) { /* Settings are a convenience; never block printing. */ }
         catch (UnauthorizedAccessException) { /* Settings are a convenience; never block printing. */ }
@@ -376,7 +550,7 @@ public sealed partial class MainWindow : Window
             _lastMissingCount = missingCount;
             var selected = QueueList.SelectedItems.Cast<QueueItem>().ToList();
             RefreshQueue("ファイルの状態が変わりました");
-            foreach (var item in selected.Where(item => _queue.Contains(item)))
+            foreach (var item in selected.Where(item => _view.Contains(item)))
                 QueueList.SelectedItems.Add(item);
         }
         if (PrinterComboBox.SelectedItem is not string printerName)
@@ -394,12 +568,21 @@ public sealed partial class MainWindow : Window
 
     private void RefreshQueue(string? message = null)
     {
-        QueueList.ItemsSource = null;
-        QueueList.ItemsSource = _queue;
+        var visible = QueueView.Apply(
+            _queue,
+            SearchBox.Text,
+            (QueueStatusFilter)Math.Max(0, StatusFilterComboBox.SelectedIndex),
+            (QueueSortOrder)Math.Max(0, SortComboBox.SelectedIndex));
+        _view.Clear();
+        foreach (var item in visible)
+            _view.Add(item);
+        QueueList.CanReorderItems = IsPlainQueueView;
         var pending = _queue.Count(item => item.Status == QueueStatus.Pending);
         var submitted = _queue.Count(item => item.Status == QueueStatus.Submitted);
         var errors = _queue.Count(item => item.Status == QueueStatus.Error);
-        QueueCountText.Text = $"{_queue.Count} ファイル";
+        QueueCountText.Text = visible.Count == _queue.Count
+            ? $"{_queue.Count} ファイル"
+            : $"{visible.Count} / {_queue.Count} ファイル";
         SetStatus(message ?? $"待機 {pending}  ・  送信済み {submitted}  ・  エラー {errors}");
         EmptyState.Visibility = _queue.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         QueueList.Visibility = _queue.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
