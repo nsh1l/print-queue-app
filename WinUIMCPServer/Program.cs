@@ -20,8 +20,21 @@ public partial class App : Application
 
 public static class Program
 {
+    // Held for the process lifetime so a second launch can detect this instance
+    // instead of opening a second window that fights over queue.json.
+    private static Mutex? _singleInstanceMutex;
+
     [System.Runtime.InteropServices.DllImport("Microsoft.ui.xaml.dll")]
     private static extern void XamlCheckProcessRequirements();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string? className, string windowName);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
 
     [STAThread]
     public static void Main(string[] args)
@@ -46,6 +59,26 @@ public static class Program
         if (args.Length == 1 && args[0] == "--self-test")
         {
             QueueItemSelfTest.Run();
+            return;
+        }
+
+        bool isFirstInstance;
+        try
+        {
+            _singleInstanceMutex = new Mutex(initiallyOwned: true, @"Local\AYP.PrintQueue.SingleInstance", out isFirstInstance);
+        }
+        catch (AbandonedMutexException)
+        {
+            isFirstInstance = true;
+        }
+        if (!isFirstInstance)
+        {
+            var existing = FindWindow(null, "AYP Print-Queue");
+            if (existing != IntPtr.Zero)
+            {
+                ShowWindow(existing, 9); // SW_RESTORE
+                SetForegroundWindow(existing);
+            }
             return;
         }
 

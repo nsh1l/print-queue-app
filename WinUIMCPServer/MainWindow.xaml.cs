@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -14,22 +13,43 @@ namespace PrintQueueApp.WinUI;
 public sealed partial class MainWindow : Window
 {
     private readonly List<QueueItem> _queue = [];
+    private readonly QueueUndoStack _undo = new();
     private readonly DispatcherTimer _healthTimer;
+    private AppSettings _settings = new();
     private bool _isSubmitting;
     private bool _isUpdatingZoom;
+    private bool _isLoadingSettings = true;
+    private int _lastMissingCount;
 
     public MainWindow()
     {
+        _settings = SettingsPersistence.Load();
         _isUpdatingZoom = true;
         InitializeComponent();
         _isUpdatingZoom = false;
-        UpdateZoomControls(MainScrollViewer.ZoomFactor);
+        UpdateZoomControls(_settings.Zoom);
+        MainScrollViewer.Loaded += (_, _) => SetZoom(_settings.Zoom);
         Title = "AYP Print-Queue";
-        AppWindow.Resize(new SizeInt32(1100, 760));
-        Closed += (_, _) => SaveQueue();
-        _queue.AddRange(QueuePersistence.Load());
+        var width = _settings.WindowWidth ?? 1100;
+        var height = _settings.WindowHeight ?? 760;
+        if (_settings.WindowX is int windowX && _settings.WindowY is int windowY)
+            AppWindow.MoveAndResize(new RectInt32(windowX, windowY, width, height));
+        else
+            AppWindow.Resize(new SizeInt32(width, height));
+        PreserveOrderCheckBox.IsChecked = _settings.PreserveOrder;
+        PreserveOrderCheckBox.Checked += (_, _) => SaveSettings();
+        PreserveOrderCheckBox.Unchecked += (_, _) => SaveSettings();
+        Closed += (_, _) =>
+        {
+            SaveSettings();
+            SaveQueue();
+        };
+        var (restored, loadWarning) = QueuePersistence.Load();
+        _queue.AddRange(restored);
+        _lastMissingCount = _queue.Count(item => item.IsMissing);
         LoadPrinters();
-        RefreshQueue("前回のキューを読み込みました。再送は手動で実行してください");
+        _isLoadingSettings = false;
+        RefreshQueue(loadWarning ?? "前回のキューを読み込みました。再送は手動で実行してください");
 
         _healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         _healthTimer.Tick += (_, _) => RefreshPrinterHealth();
@@ -70,6 +90,7 @@ public sealed partial class MainWindow : Window
         ZoomSlider.Value = target;
         _isUpdatingZoom = false;
         ZoomLevelText.Text = UiZoom.Label(target);
+        _settings = _settings with { Zoom = target };
         ZoomOutButton.IsEnabled = target > UiZoom.Minimum;
         ZoomInButton.IsEnabled = target < UiZoom.Maximum;
     }
@@ -162,17 +183,27 @@ public sealed partial class MainWindow : Window
     {
         if (_isSubmitting) return;
         var selected = QueueList.SelectedItems.Cast<QueueItem>().ToHashSet();
+        _undo.Push(_queue.Select((item, index) => (index, item)).Where(pair => selected.Contains(pair.item)));
         _queue.RemoveAll(item => selected.Contains(item));
         if (selected.Count > 0) RecordHistory($"削除: {selected.Count}件");
-        RefreshQueue(selected.Count > 0 ? $"{selected.Count}件削除しました" : null);
+        RefreshQueue(selected.Count > 0 ? $"{selected.Count}件削除しました（Ctrl+Zで元に戻せます）" : null);
+    }
+
+    private void OnUndoClick(object sender, RoutedEventArgs eventArgs)
+    {
+        if (_isSubmitting) return;
+        var restored = _undo.Undo(_queue);
+        if (restored > 0) RecordHistory($"元に戻す: {restored}件");
+        RefreshQueue(restored > 0 ? $"{restored}件を元に戻しました" : "元に戻せるものがありません");
     }
 
     private void OnClearClick(object sender, RoutedEventArgs eventArgs)
     {
         if (_isSubmitting || _queue.Count == 0) return;
+        _undo.Push(_queue.Select((item, index) => (index, item)));
         _queue.Clear();
         RecordHistory("キューをクリア");
-        RefreshQueue("キューをクリアしました");
+        RefreshQueue("キューをクリアしました（Ctrl+Zで元に戻せます）");
     }
 
     private async void OnPrintAllClick(object sender, RoutedEventArgs eventArgs)
@@ -278,6 +309,7 @@ public sealed partial class MainWindow : Window
         ResendSelectedButton.IsEnabled = false;
         RetrySelectedErrorsButton.IsEnabled = false;
         ClearButton.IsEnabled = enabled && _queue.Count > 0;
+        UndoButton.IsEnabled = enabled && _undo.CanUndo;
         if (enabled) UpdateSelectionButtons();
     }
 
@@ -287,12 +319,30 @@ public sealed partial class MainWindow : Window
         SendSelectedButton.IsEnabled = selected.Any(item => item.Status == QueueStatus.Pending);
         ResendSelectedButton.IsEnabled = selected.Any(item => item.Status == QueueStatus.Submitted);
         RetrySelectedErrorsButton.IsEnabled = selected.Any(item => item.Status == QueueStatus.Error);
+        UndoButton.IsEnabled = !_isSubmitting && _undo.CanUndo;
     }
 
     private void OnPrinterSelectionChanged(object sender, SelectionChangedEventArgs eventArgs)
     {
+        if (!_isLoadingSettings && PrinterComboBox.SelectedItem is string)
+            SaveSettings();
         if (!_isSubmitting) RefreshQueue();
         RefreshPrinterHealth();
+    }
+
+    private void SaveSettings()
+    {
+        _settings = new AppSettings(
+            PrinterName: PrinterComboBox.SelectedItem as string ?? _settings.PrinterName,
+            PreserveOrder: PreserveOrderCheckBox.IsChecked == true,
+            Zoom: _settings.Zoom,
+            WindowX: AppWindow.Position.X,
+            WindowY: AppWindow.Position.Y,
+            WindowWidth: AppWindow.Size.Width,
+            WindowHeight: AppWindow.Size.Height);
+        try { SettingsPersistence.Save(_settings); }
+        catch (IOException) { /* Settings are a convenience; never block printing. */ }
+        catch (UnauthorizedAccessException) { /* Settings are a convenience; never block printing. */ }
     }
 
     private void OnRefreshPrintersClick(object sender, RoutedEventArgs eventArgs) => LoadPrinters();
@@ -305,6 +355,7 @@ public sealed partial class MainWindow : Window
             var printers = PrinterCatalog.GetInstalledPrinterNames();
             PrinterComboBox.ItemsSource = printers;
             PrinterComboBox.SelectedItem = printers.FirstOrDefault(name => string.Equals(name, previous, StringComparison.CurrentCultureIgnoreCase))
+                ?? printers.FirstOrDefault(name => string.Equals(name, _settings.PrinterName, StringComparison.CurrentCultureIgnoreCase))
                 ?? printers.FirstOrDefault(name => string.Equals(name, PrinterCatalog.GetDefaultPrinterName(), StringComparison.CurrentCultureIgnoreCase))
                 ?? printers.FirstOrDefault();
             RefreshQueue(printers.Count == 0 ? "利用できるプリンターが見つかりません" : "プリンター一覧を更新しました");
@@ -319,6 +370,15 @@ public sealed partial class MainWindow : Window
 
     private void RefreshPrinterHealth()
     {
+        var missingCount = _queue.Count(item => item.IsMissing);
+        if (missingCount != _lastMissingCount)
+        {
+            _lastMissingCount = missingCount;
+            var selected = QueueList.SelectedItems.Cast<QueueItem>().ToList();
+            RefreshQueue("ファイルの状態が変わりました");
+            foreach (var item in selected.Where(item => _queue.Contains(item)))
+                QueueList.SelectedItems.Add(item);
+        }
         if (PrinterComboBox.SelectedItem is not string printerName)
         {
             PrinterHealthText.Text = "プリンター未選択";
@@ -356,20 +416,36 @@ public sealed partial class MainWindow : Window
 
     private static void RecordHistory(string message)
     {
-        try
-        {
-            var path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AYP", "PrintQueue", "history.log");
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            File.AppendAllText(path, $"{DateTimeOffset.Now:O}\t{message}{Environment.NewLine}");
-        }
+        try { HistoryLog.Append(message); }
         catch (IOException) { /* History is diagnostic; it must not block printing. */ }
+        catch (UnauthorizedAccessException) { /* History is diagnostic; it must not block printing. */ }
     }
 
-    private void OnOpenHistoryClick(object sender, RoutedEventArgs eventArgs)
+    private async void OnOpenHistoryClick(object sender, RoutedEventArgs eventArgs)
     {
-        var path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AYP", "PrintQueue", "history.log");
-        if (!File.Exists(path)) RecordHistory("履歴を開く");
-        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        IReadOnlyList<string> lines;
+        try { lines = HistoryLog.ReadTail(200); }
+        catch (IOException) { lines = []; }
+        catch (UnauthorizedAccessException) { lines = []; }
+        var dialog = new ContentDialog
+        {
+            Title = "操作履歴",
+            Content = new ScrollViewer
+            {
+                Height = 420,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock
+                {
+                    FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
+                    FontSize = 12,
+                    IsTextSelectionEnabled = true,
+                    Text = lines.Count == 0 ? "履歴はまだありません" : string.Join(Environment.NewLine, lines),
+                },
+            },
+            CloseButtonText = "閉じる",
+            XamlRoot = Root.XamlRoot,
+        };
+        await dialog.ShowAsync();
     }
 
     private void SetStatus(string message)

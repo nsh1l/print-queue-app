@@ -44,18 +44,23 @@ public sealed class QueueItem
     public string ExtensionLabel => System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant();
     public string AccessibleName => $"{Name}、{Detail}";
     public string SubmittedAtLabel => SubmittedAt?.ToLocalTime().ToString("yyyy/MM/dd HH:mm:ss") ?? "—";
-    public string StatusLabel => Status switch
-    {
-        QueueStatus.Submitted => "送信済み",
-        QueueStatus.Error => "エラー",
-        _ => "待機中",
-    };
-    public string StatusGlyph => Status switch
-    {
-        QueueStatus.Submitted => "\uE73E",
-        QueueStatus.Error => "\uEA39",
-        _ => "\uE121",
-    };
+    public bool IsMissing => !File.Exists(Path);
+    public string StatusLabel => IsMissing && Status == QueueStatus.Pending
+        ? "見つかりません"
+        : Status switch
+        {
+            QueueStatus.Submitted => "送信済み",
+            QueueStatus.Error => "エラー",
+            _ => "待機中",
+        };
+    public string StatusGlyph => IsMissing && Status == QueueStatus.Pending
+        ? "\uEA39"
+        : Status switch
+        {
+            QueueStatus.Submitted => "\uE73E",
+            QueueStatus.Error => "\uEA39",
+            _ => "\uE121",
+        };
 
     public static bool IsSupported(string path) => SupportedExtensions.Contains(System.IO.Path.GetExtension(path));
 
@@ -159,37 +164,205 @@ internal static class QueuePersistence
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "AYP", "PrintQueue", "queue.json");
 
-    public static List<QueueItem> Load()
+    public static (List<QueueItem> Items, string? Warning) Load() => Load(GetPath());
+
+    internal static (List<QueueItem> Items, string? Warning) Load(string path)
     {
         try
         {
-            var json = File.ReadAllText(GetPath());
-            return (JsonSerializer.Deserialize<List<QueueItemSnapshot>>(json, Options) ?? [])
-                .Where(snapshot => !string.IsNullOrWhiteSpace(snapshot.Path) && File.Exists(snapshot.Path))
-                .Select(QueueItem.FromSnapshot)
-                .ToList();
+            return (ReadItems(path), null);
         }
-        catch (FileNotFoundException) { return []; }
-        catch (DirectoryNotFoundException) { return []; }
-        catch (JsonException) { return []; }
-        catch (IOException) { return []; }
-        catch (UnauthorizedAccessException) { return []; }
+        catch (FileNotFoundException) { return ([], null); }
+        catch (DirectoryNotFoundException) { return ([], null); }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+        {
+            // Never silently overwrite a queue we could not read: keep the
+            // unreadable file aside and fall back to the previous generation.
+            var preserved = PreserveUnreadable(path);
+            try
+            {
+                var recovered = ReadItems(BackupPath(path));
+                return (recovered, $"キューを読み込めなかったため、バックアップから{recovered.Count}件を復元しました" +
+                    (preserved is null ? string.Empty : $"（読めなかったファイルは {System.IO.Path.GetFileName(preserved)} に退避）"));
+            }
+            catch (Exception backupException) when (backupException is JsonException or IOException or UnauthorizedAccessException or FileNotFoundException or DirectoryNotFoundException)
+            {
+                return ([], "キューを読み込めませんでした" +
+                    (preserved is null ? string.Empty : $"（読めなかったファイルは {System.IO.Path.GetFileName(preserved)} に退避）"));
+            }
+        }
     }
 
-    public static void Save(IEnumerable<QueueItem> items)
+    private static List<QueueItem> ReadItems(string path)
     {
-        var path = GetPath();
+        var json = File.ReadAllText(path);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return (JsonSerializer.Deserialize<List<QueueItemSnapshot>>(json, Options) ?? [])
+            .Where(snapshot => !string.IsNullOrWhiteSpace(snapshot.Path) && seen.Add(System.IO.Path.GetFullPath(snapshot.Path)))
+            .Select(QueueItem.FromSnapshot)
+            .ToList();
+    }
+
+    private static string BackupPath(string path) => $"{path}.bak";
+
+    private static string? PreserveUnreadable(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var preserved = $"{path}.corrupt-{DateTime.Now:yyyyMMddHHmmss}.bak";
+            File.Copy(path, preserved, overwrite: false);
+            return preserved;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public static void Save(IEnumerable<QueueItem> items) => Save(items, GetPath());
+
+    internal static void Save(IEnumerable<QueueItem> items, string path)
+    {
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
         var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             File.WriteAllText(temporaryPath, JsonSerializer.Serialize(items.Select(item => item.ToSnapshot()).ToList(), Options));
+            if (File.Exists(path))
+            {
+                try { File.Copy(path, BackupPath(path), overwrite: true); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { /* Backup is best-effort; saving must proceed. */ }
+            }
             File.Move(temporaryPath, path, true);
         }
         finally
         {
             if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
         }
+    }
+}
+
+internal sealed class QueueUndoStack
+{
+    private const int MaxEntries = 10;
+    private readonly Stack<IReadOnlyList<(int Index, QueueItem Item)>> _entries = new();
+
+    public bool CanUndo => _entries.Count > 0;
+
+    public void Push(IEnumerable<(int Index, QueueItem Item)> removed)
+    {
+        var entry = removed.OrderBy(pair => pair.Index).ToList();
+        if (entry.Count == 0) return;
+        _entries.Push(entry);
+        while (_entries.Count > MaxEntries)
+        {
+            var kept = _entries.Take(MaxEntries).Reverse().ToList();
+            _entries.Clear();
+            foreach (var item in kept) _entries.Push(item);
+        }
+    }
+
+    // Reinserts the most recently removed items at their original positions,
+    // skipping any path that is back in the queue already. Returns how many returned.
+    public int Undo(List<QueueItem> queue)
+    {
+        if (!_entries.TryPop(out var entry)) return 0;
+        var knownPaths = queue.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var restored = 0;
+        foreach (var (index, item) in entry)
+        {
+            if (!knownPaths.Add(item.Path)) continue;
+            queue.Insert(Math.Clamp(index, 0, queue.Count), item);
+            restored++;
+        }
+        return restored;
+    }
+}
+
+public sealed record AppSettings(
+    string? PrinterName = null,
+    bool PreserveOrder = false,
+    double Zoom = UiZoom.Default,
+    int? WindowX = null,
+    int? WindowY = null,
+    int? WindowWidth = null,
+    int? WindowHeight = null)
+{
+    public AppSettings Sanitized() => this with
+    {
+        PrinterName = string.IsNullOrWhiteSpace(PrinterName) ? null : PrinterName,
+        Zoom = UiZoom.Clamp(Zoom),
+        WindowWidth = WindowWidth is null ? null : Math.Clamp(WindowWidth.Value, 800, 10000),
+        WindowHeight = WindowHeight is null ? null : Math.Clamp(WindowHeight.Value, 600, 10000),
+    };
+}
+
+internal static class SettingsPersistence
+{
+    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.General) { WriteIndented = true };
+
+    public static string GetPath() => System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "AYP", "PrintQueue", "settings.json");
+
+    public static AppSettings Load() => Load(GetPath());
+
+    internal static AppSettings Load(string path)
+    {
+        try
+        {
+            return (JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), Options) ?? new AppSettings()).Sanitized();
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return new AppSettings();
+        }
+    }
+
+    public static void Save(AppSettings settings) => Save(settings, GetPath());
+
+    internal static void Save(AppSettings settings, string path)
+    {
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(settings.Sanitized(), Options));
+            File.Move(temporaryPath, path, true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        }
+    }
+}
+
+internal static class HistoryLog
+{
+    internal const long MaxBytes = 1024 * 1024;
+
+    public static string GetPath() => System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "AYP", "PrintQueue", "history.log");
+
+    public static void Append(string message) => Append(GetPath(), message, MaxBytes);
+
+    internal static void Append(string path, string message, long maxBytes)
+    {
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        var existing = new FileInfo(path);
+        if (existing.Exists && existing.Length >= maxBytes)
+            File.Move(path, $"{path}.1", overwrite: true);
+        File.AppendAllText(path, $"{DateTimeOffset.Now:O}\t{message}{Environment.NewLine}");
+    }
+
+    public static IReadOnlyList<string> ReadTail(int maxLines)
+    {
+        var path = GetPath();
+        return File.Exists(path)
+            ? File.ReadLines(path).TakeLast(maxLines).ToList()
+            : [];
     }
 }
 
@@ -377,14 +550,77 @@ internal static class QueueItemSelfTest
             throw new InvalidOperationException("A printer must be selected before submission.");
 
         var missing = new QueueItem(System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"{Guid.NewGuid()}.pdf"));
-        if (missing.ExtensionLabel != "PDF" || missing.StatusLabel != "待機中")
+        if (missing.ExtensionLabel != "PDF" || missing.StatusLabel != "見つかりません")
             throw new InvalidOperationException("Queue display metadata must match the file and status.");
         missing.SubmitToPrinter("Test Printer");
         if (missing.Status != QueueStatus.Error)
             throw new InvalidOperationException("Missing documents must not be submitted to the printer.");
 
         TestParallelDispatch();
+        TestPersistenceAndUndo();
         Console.WriteLine("QueueItem self-test passed.");
+    }
+
+
+    private static void TestPersistenceAndUndo()
+    {
+        var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"print-queue-self-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var queuePath = System.IO.Path.Combine(directory, "queue.json");
+            var presentPath = System.IO.Path.Combine(directory, "present.pdf");
+            File.WriteAllText(presentPath, "present");
+            var missingPath = System.IO.Path.Combine(directory, "missing.pdf");
+
+            // Missing files stay in the restored queue instead of vanishing.
+            QueuePersistence.Save([new QueueItem(presentPath), new QueueItem(missingPath)], queuePath);
+            var (loaded, warning) = QueuePersistence.Load(queuePath);
+            if (warning is not null || loaded.Count != 2 || !loaded[1].IsMissing)
+                throw new InvalidOperationException("Restored queues must keep missing files visible.");
+
+            // A second save keeps the previous generation as .bak; corrupting the
+            // main file recovers from it and preserves the unreadable file.
+            QueuePersistence.Save([new QueueItem(presentPath)], queuePath);
+            File.WriteAllText(queuePath, "{ not json");
+            var (recovered, recoveryWarning) = QueuePersistence.Load(queuePath);
+            if (recoveryWarning is null || recovered.Count != 2)
+                throw new InvalidOperationException("A corrupt queue must recover from the backup generation.");
+            if (!Directory.EnumerateFiles(directory, "queue.json.corrupt-*.bak").Any())
+                throw new InvalidOperationException("The unreadable queue file must be preserved, not overwritten.");
+
+            // Undo restores removed items at their original positions and status.
+            var first = new QueueItem(presentPath);
+            var second = new QueueItem(missingPath);
+            var queue = new List<QueueItem> { first, second };
+            var undo = new QueueUndoStack();
+            undo.Push([(1, second), (0, first)]);
+            queue.Clear();
+            if (!undo.CanUndo || undo.Undo(queue) != 2 || queue[0] != first || queue[1] != second || undo.CanUndo)
+                throw new InvalidOperationException("Undo must restore removed items in order.");
+
+            // Settings round-trip with clamping.
+            var settingsPath = System.IO.Path.Combine(directory, "settings.json");
+            SettingsPersistence.Save(new AppSettings("Printer A", true, 9.9, 10, 20, 100, 100), settingsPath);
+            var settings = SettingsPersistence.Load(settingsPath);
+            if (settings.PrinterName != "Printer A" || !settings.PreserveOrder ||
+                settings.Zoom != UiZoom.Maximum || settings.WindowWidth != 800 || settings.WindowHeight != 600)
+                throw new InvalidOperationException("Settings must round-trip with sane clamping.");
+            File.WriteAllText(settingsPath, "{ broken");
+            if (SettingsPersistence.Load(settingsPath) != new AppSettings())
+                throw new InvalidOperationException("Broken settings must fall back to defaults.");
+
+            // History rotates instead of growing forever.
+            var historyPath = System.IO.Path.Combine(directory, "history.log");
+            HistoryLog.Append(historyPath, new string('x', 64), maxBytes: 32);
+            HistoryLog.Append(historyPath, "after rotation", maxBytes: 32);
+            if (!File.Exists($"{historyPath}.1") || !File.ReadAllText(historyPath).Contains("after rotation"))
+                throw new InvalidOperationException("History must rotate at the size limit.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static void TestParallelDispatch()

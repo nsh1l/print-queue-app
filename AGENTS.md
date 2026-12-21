@@ -9,7 +9,7 @@ Windows用のスタンドアローン印刷キューアプリ。ローカルでX
 ## Stack
 
 - .NET 8 SDK / WinUI 3 (Windows App SDK); target `net8.0-windows10.0.19041.0`, runtime `win-x64`
-- `Microsoft.WindowsAppSDK` 2.3.1, Windows Shell `printto` verb
+- `Microsoft.WindowsAppSDK` 2.7.2, Windows Shell `printto` verb
 - Windows 10 version 2004 (build 19041)以降を対象にする
 
 ## Build and test (Windows PowerShell)
@@ -58,8 +58,11 @@ ZIP `dist\AYP-Print-Queue-win-x64` as the release artifact. `bin/`, `obj/`, and 
 
 ## Persistence, privacy, and UI behavior
 
-- Queue state is JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\queue.json`; save through the existing temporary-file-then-move path.
-- Operation history is `%LOCALAPPDATA%\\AYP\\PrintQueue\\history.log`; it records metadata and must never store file contents.
+- Queue state is JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\queue.json`; save through the existing temporary-file-then-move path. Each save keeps the previous generation as `queue.json.bak`; an unreadable queue is preserved as `queue.json.corrupt-<timestamp>.bak` and recovered from the backup instead of being overwritten empty. Restored items whose files are missing stay in the queue labeled 見つかりません.
+- Settings (last printer, preserve-order, UI zoom, window position/size) are JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\settings.json`; broken settings fall back to defaults.
+- The app is single-instance (named mutex); a second launch foregrounds the existing window. `--self-test` and `--print-test` bypass the mutex.
+- Removing items or clearing the queue pushes an undo entry (Ctrl+Z, max 10); undo reinserts items at their original positions with their status intact.
+- Operation history is `%LOCALAPPDATA%\\AYP\\PrintQueue\\history.log`, rotated to `history.log.1` at 1MB and viewable in-app (last 200 lines); it records metadata and must never store file contents.
 - Restored items do not auto-submit. Preserve stored status, printer, timestamp, file size, and last-write metadata when changing snapshots.
 - Submission checks for missing or changed files before the confirmation dialog; cancellation must leave the queue state unchanged.
 - Preserve the existing `x:Bind`/`INotifyPropertyChanged`-free refresh pattern, multi-select actions, and `AutomationProperties.LiveSetting="Polite"` status notification unless the UI architecture is deliberately changed.

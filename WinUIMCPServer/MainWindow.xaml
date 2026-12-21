@@ -54,6 +54,10 @@
                 <AppBarButton x:Name="MoveDownButton" Click="OnMoveDownClick" IsEnabled="False" Label="下へ"><AppBarButton.Icon><FontIcon Glyph="&#xE70D;" /></AppBarButton.Icon></AppBarButton>
                 <AppBarButton x:Name="SendSelectedButton" Click="OnSendSelectedClick" IsEnabled="False" Label="選択を送信"><AppBarButton.Icon><SymbolIcon Symbol="Play" /></AppBarButton.Icon></AppBarButton>
                 <CommandBar.SecondaryCommands>
+                    <AppBarButton x:Name="UndoButton" Click="OnUndoClick" IsEnabled="False" Label="元に戻す">
+                        <AppBarButton.Icon><SymbolIcon Symbol="Undo" /></AppBarButton.Icon>
+                        <AppBarButton.KeyboardAccelerators><KeyboardAccelerator Key="Z" Modifiers="Control" /></AppBarButton.KeyboardAccelerators>
+                    </AppBarButton>
                     <AppBarButton x:Name="RetryErrorsButton" Click="OnRetryErrorsClick" IsEnabled="False" Label="エラーを再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="ResendButton" Click="OnResendClick" IsEnabled="False" Label="送信済みを再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="ResendSelectedButton" Click="OnResendSelectedClick" IsEnabled="False" Label="選択を再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
