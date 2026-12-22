@@ -66,6 +66,11 @@
                     <AppBarButton x:Name="ResendSelectedButton" Click="OnResendSelectedClick" IsEnabled="False" Label="選択を再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="RetrySelectedErrorsButton" Click="OnRetrySelectedErrorsClick" IsEnabled="False" Label="選択エラーを再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="ClearButton" Click="OnClearClick" IsEnabled="False" Label="すべてクリア"><AppBarButton.Icon><SymbolIcon Symbol="Clear" /></AppBarButton.Icon></AppBarButton>
+                    <AppBarButton x:Name="RoutingRulesButton" Click="OnRoutingRulesClick" Label="振り分けルール"><AppBarButton.Icon><SymbolIcon Symbol="Sort" /></AppBarButton.Icon></AppBarButton>
+                    <AppBarButton x:Name="CopiesButton" Click="OnCopiesClick" IsEnabled="False" Label="選択の部数を設定"><AppBarButton.Icon><SymbolIcon Symbol="Copy" /></AppBarButton.Icon></AppBarButton>
+                    <AppBarButton x:Name="ScheduleButton" Click="OnScheduleClick" Label="予約送信"><AppBarButton.Icon><SymbolIcon Symbol="Clock" /></AppBarButton.Icon></AppBarButton>
+                    <AppBarToggleButton x:Name="MoveSubmittedToggle" Click="OnMoveSubmittedClick" Label="送信後に印刷済みへ移動" />
+                    <AppBarToggleButton x:Name="CompletionToastToggle" Click="OnCompletionToastClick" Label="送信完了を通知" />
                     <AppBarToggleButton x:Name="ExplorerIntegrationToggle" Click="OnExplorerIntegrationClick" Label="右クリック・送る連携" />
                     <AppBarToggleButton x:Name="WatchFolderToggle" Click="OnWatchFolderToggleClick" Label="監視フォルダ" />
                     <AppBarButton x:Name="ChooseWatchFolderButton" Click="OnChooseWatchFolderClick" Label="監視フォルダを選択">
@@ -124,7 +129,7 @@
                     </ComboBox>
                 </Grid>
                 <Grid Grid.Row="2" Padding="16,9" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /><ColumnDefinition Width="110" /><ColumnDefinition Width="180" /><ColumnDefinition Width="160" /></Grid.ColumnDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /><ColumnDefinition Width="150" /><ColumnDefinition Width="180" /><ColumnDefinition Width="160" /></Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="1" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="名前" />
                     <TextBlock Grid.Column="2" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="種類" />
                     <TextBlock Grid.Column="3" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="状態" />
@@ -141,13 +146,13 @@
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="local:QueueItem">
                                 <Grid MinHeight="52" AutomationProperties.Name="{x:Bind AccessibleName, Mode=OneTime}" ToolTipService.ToolTip="{x:Bind Detail, Mode=OneTime}">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /><ColumnDefinition Width="110" /><ColumnDefinition Width="180" /><ColumnDefinition Width="160" /></Grid.ColumnDefinitions>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /><ColumnDefinition Width="150" /><ColumnDefinition Width="180" /><ColumnDefinition Width="160" /></Grid.ColumnDefinitions>
                                     <FontIcon FontSize="22" Foreground="{ThemeResource AccentFillColorDefaultBrush}" Glyph="&#xE8A5;" />
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                         <TextBlock FontWeight="SemiBold" Text="{x:Bind Name, Mode=OneTime}" TextTrimming="CharacterEllipsis" />
                                         <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{x:Bind DirectoryPath, Mode=OneTime}" TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
-                                    <TextBlock Grid.Column="2" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{x:Bind ExtensionLabel, Mode=OneTime}" />
+                                    <TextBlock Grid.Column="2" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{x:Bind MetaLabel, Mode=OneTime}" />
                                     <StackPanel Grid.Column="3" VerticalAlignment="Center" Orientation="Horizontal" Spacing="7">
                                         <FontIcon FontSize="14" Glyph="{x:Bind StatusGlyph, Mode=OneTime}" />
                                         <TextBlock Text="{x:Bind StatusLabel, Mode=OneTime}" />
