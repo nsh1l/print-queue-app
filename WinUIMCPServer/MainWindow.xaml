@@ -46,6 +46,9 @@
                     <AppBarButton.Icon><SymbolIcon Symbol="Add" /></AppBarButton.Icon>
                     <AppBarButton.KeyboardAccelerators><KeyboardAccelerator Key="O" Modifiers="Control" /></AppBarButton.KeyboardAccelerators>
                 </AppBarButton>
+                <AppBarButton x:Name="ChooseFolderButton" Click="OnChooseFolderClick" Label="フォルダを追加">
+                    <AppBarButton.Icon><SymbolIcon Symbol="Folder" /></AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="RemoveButton" Click="OnRemoveSelectedClick" IsEnabled="False" Label="選択を削除">
                     <AppBarButton.Icon><SymbolIcon Symbol="Delete" /></AppBarButton.Icon>
                     <AppBarButton.KeyboardAccelerators><KeyboardAccelerator Key="Delete" /></AppBarButton.KeyboardAccelerators>
@@ -63,6 +66,11 @@
                     <AppBarButton x:Name="ResendSelectedButton" Click="OnResendSelectedClick" IsEnabled="False" Label="選択を再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="RetrySelectedErrorsButton" Click="OnRetrySelectedErrorsClick" IsEnabled="False" Label="選択エラーを再送"><AppBarButton.Icon><SymbolIcon Symbol="Refresh" /></AppBarButton.Icon></AppBarButton>
                     <AppBarButton x:Name="ClearButton" Click="OnClearClick" IsEnabled="False" Label="すべてクリア"><AppBarButton.Icon><SymbolIcon Symbol="Clear" /></AppBarButton.Icon></AppBarButton>
+                    <AppBarToggleButton x:Name="ExplorerIntegrationToggle" Click="OnExplorerIntegrationClick" Label="右クリック・送る連携" />
+                    <AppBarToggleButton x:Name="WatchFolderToggle" Click="OnWatchFolderToggleClick" Label="監視フォルダ" />
+                    <AppBarButton x:Name="ChooseWatchFolderButton" Click="OnChooseWatchFolderClick" Label="監視フォルダを選択">
+                        <AppBarButton.Icon><SymbolIcon Symbol="Folder" /></AppBarButton.Icon>
+                    </AppBarButton>
                     <AppBarButton Click="OnOpenHistoryClick" Label="操作履歴を開く"><AppBarButton.Icon><SymbolIcon Symbol="Clock" /></AppBarButton.Icon></AppBarButton>
                 </CommandBar.SecondaryCommands>
             </CommandBar>
@@ -81,7 +89,9 @@
                 </Border>
                 <Border Grid.Column="1" Margin="12,0,0,0" Padding="12,10" Background="{ThemeResource SubtleFillColorSecondaryBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6">
                     <StackPanel Spacing="4">
-                        <Button x:Name="PrintButton" AutomationProperties.Name="待機中のファイルを選択したプリンターへ送信" Click="OnPrintAllClick" Content="選択したプリンターへ送信" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" />
+                        <Button x:Name="PrintButton" AutomationProperties.Name="待機中のファイルを選択したプリンターへ送信" Click="OnPrintAllClick" Content="選択したプリンターへ送信" IsEnabled="False" Style="{StaticResource AccentButtonStyle}">
+                            <Button.KeyboardAccelerators><KeyboardAccelerator Key="P" Modifiers="Control" /></Button.KeyboardAccelerators>
+                        </Button>
                         <CheckBox x:Name="PreserveOrderCheckBox" Content="順番どおりに送信" ToolTipService.ToolTip="並列送信を無効にして、キュー順に1件ずつ送信します" />
                     </StackPanel>
                 </Border>
@@ -90,21 +100,41 @@
 
         <Border x:Name="QueueSurface" Grid.Row="2" AllowDrop="True" AutomationProperties.Name="印刷ファイルのドロップ領域とキュー一覧" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" DragOver="OnDragOver" Drop="OnDrop">
             <Grid>
-                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                 <Grid Padding="14,10" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                     <SymbolIcon Margin="0,0,10,0" Symbol="Print" />
                     <TextBlock Grid.Column="1" VerticalAlignment="Center" FontWeight="SemiBold" Text="印刷するファイル" />
                 </Grid>
-                <Grid Grid.Row="1" Padding="16,9" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                <Grid Grid.Row="1" Padding="14,8">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBox x:Name="SearchBox" PlaceholderText="名前で検索" TextChanged="OnSearchTextChanged" AutomationProperties.Name="名前で検索" />
+                    <ComboBox x:Name="StatusFilterComboBox" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="0" SelectionChanged="OnViewOptionChanged" AutomationProperties.Name="状態フィルタ">
+                        <ComboBoxItem Content="すべて" />
+                        <ComboBoxItem Content="待機中" />
+                        <ComboBoxItem Content="送信済み" />
+                        <ComboBoxItem Content="エラー" />
+                        <ComboBoxItem Content="見つかりません" />
+                    </ComboBox>
+                    <ComboBox x:Name="SortComboBox" Grid.Column="2" Margin="8,0,0,0" SelectedIndex="0" SelectionChanged="OnViewOptionChanged" AutomationProperties.Name="並び替え">
+                        <ComboBoxItem Content="キュー順" />
+                        <ComboBoxItem Content="名前順" />
+                        <ComboBoxItem Content="追加順" />
+                        <ComboBoxItem Content="サイズ順" />
+                    </ComboBox>
+                </Grid>
+                <Grid Grid.Row="2" Padding="16,9" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="44" /><ColumnDefinition Width="*" /><ColumnDefinition Width="110" /><ColumnDefinition Width="180" /><ColumnDefinition Width="160" /></Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="1" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="名前" />
                     <TextBlock Grid.Column="2" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="種類" />
                     <TextBlock Grid.Column="3" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="状態" />
                     <TextBlock Grid.Column="4" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="送信日時" />
                 </Grid>
-                <Grid Grid.Row="2">
-                    <ListView x:Name="QueueList" HorizontalContentAlignment="Stretch" SelectionChanged="OnQueueSelectionChanged" SelectionMode="Multiple" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollMode="Enabled">
+                <Grid Grid.Row="3">
+                    <ListView x:Name="QueueList" HorizontalContentAlignment="Stretch" SelectionChanged="OnQueueSelectionChanged" SelectionMode="Multiple" CanDragItems="True" CanReorderItems="True" AllowDrop="True" DragItemsCompleted="OnDragItemsCompleted" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollMode="Enabled">
+                        <ListView.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="A" Modifiers="Control" Invoked="OnSelectAllInvoked" />
+                        </ListView.KeyboardAccelerators>
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem"><Setter Property="HorizontalContentAlignment" Value="Stretch" /><Setter Property="Padding" Value="12,5" /></Style>
                         </ListView.ItemContainerStyle>

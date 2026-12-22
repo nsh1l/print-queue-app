@@ -45,7 +45,8 @@ ZIP `dist\AYP-Print-Queue-win-x64` as the release artifact. `bin/`, `obj/`, and 
 
 - `WinUIMCPServer/Program.cs` — application entry point, `--self-test`, and `--print-test`
 - `WinUIMCPServer/MainWindow.xaml(.cs)` — local WinUI queue UI, drag/drop, dialogs, accessibility status, and printer refresh
-- `WinUIMCPServer/QueueItem.cs` — supported-format validation, queue persistence, bounded submission, Win32 printer catalog/health, and self-test
+- `WinUIMCPServer/QueueItem.cs` — supported-format validation, file intake (folder recursion), command-line parsing, queue view filter/sort/reorder, watch-folder scanning, queue persistence, bounded submission, Win32 printer catalog/health, and self-test
+- `WinUIMCPServer/ShellIntegration.cs` — Explorer context-menu / SendTo registration under HKCU
 
 ## Design constraints
 
@@ -59,8 +60,10 @@ ZIP `dist\AYP-Print-Queue-win-x64` as the release artifact. `bin/`, `obj/`, and 
 ## Persistence, privacy, and UI behavior
 
 - Queue state is JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\queue.json`; save through the existing temporary-file-then-move path. Each save keeps the previous generation as `queue.json.bak`; an unreadable queue is preserved as `queue.json.corrupt-<timestamp>.bak` and recovered from the backup instead of being overwritten empty. Restored items whose files are missing stay in the queue labeled 見つかりません.
-- Settings (last printer, preserve-order, UI zoom, window position/size) are JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\settings.json`; broken settings fall back to defaults.
-- The app is single-instance (named mutex); a second launch foregrounds the existing window. `--self-test` and `--print-test` bypass the mutex.
+- Settings (last printer, preserve-order, UI zoom, window position/size, Explorer integration, watch folder) are JSON at `%LOCALAPPDATA%\\AYP\\PrintQueue\\settings.json`; broken settings fall back to defaults.
+- The app is single-instance (named mutex); a second launch forwards its command-line file/folder paths to the running window over a named pipe (`AYP.PrintQueue.Arguments`) and foregrounds it. `--self-test` and `--print-test` bypass the mutex.
+- Folder intake recurses with a 500-file cap per intake and reports added/duplicate/unsupported/missing counts. Explorer integration registers per-user (HKCU `SystemFileAssociations` + `Directory` shell verb and a SendTo shortcut); never require admin rights. The watch folder only queues supported files placed after watching starts, once size/mtime are stable across two scans; it never auto-submits.
+- Search/filter/sort are view-only; drag reorder and move buttons act on queue order and are disabled while the view is filtered or sorted.
 - Removing items or clearing the queue pushes an undo entry (Ctrl+Z, max 10); undo reinserts items at their original positions with their status intact.
 - Operation history is `%LOCALAPPDATA%\\AYP\\PrintQueue\\history.log`, rotated to `history.log.1` at 1MB and viewable in-app (last 200 lines); it records metadata and must never store file contents.
 - Restored items do not auto-submit. Preserve stored status, printer, timestamp, file size, and last-write metadata when changing snapshots.

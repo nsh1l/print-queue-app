@@ -40,6 +40,7 @@ public sealed class QueueItem
     public string? PrinterName { get; private set; }
     public long? FileSize { get; private set; }
     public DateTime? LastWriteTimeUtc { get; private set; }
+    public DateTimeOffset AddedAt { get; private set; } = DateTimeOffset.Now;
     public string DirectoryPath => System.IO.Path.GetDirectoryName(Path) ?? string.Empty;
     public string ExtensionLabel => System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant();
     public string AccessibleName => $"{Name}、{Detail}";
@@ -124,7 +125,7 @@ public sealed class QueueItem
 
     public override string ToString() => $"{Name} — {Detail}";
 
-    public QueueItemSnapshot ToSnapshot() => new(Path, Status, Detail, SubmittedAt, PrinterName, FileSize, LastWriteTimeUtc);
+    public QueueItemSnapshot ToSnapshot() => new(Path, Status, Detail, SubmittedAt, PrinterName, FileSize, LastWriteTimeUtc, AddedAt);
 
     public static QueueItem FromSnapshot(QueueItemSnapshot snapshot)
     {
@@ -135,6 +136,7 @@ public sealed class QueueItem
             SubmittedAt = snapshot.SubmittedAt,
             PrinterName = snapshot.PrinterName,
         };
+        item.AddedAt = snapshot.AddedAt ?? item.AddedAt;
         item.FileSize = snapshot.FileSize ?? item.FileSize;
         item.LastWriteTimeUtc = snapshot.LastWriteTimeUtc ?? item.LastWriteTimeUtc;
         return item;
@@ -154,7 +156,8 @@ public sealed record QueueItemSnapshot(
     DateTimeOffset? SubmittedAt,
     string? PrinterName,
     long? FileSize = null,
-    DateTime? LastWriteTimeUtc = null);
+    DateTime? LastWriteTimeUtc = null,
+    DateTimeOffset? AddedAt = null);
 
 internal static class QueuePersistence
 {
@@ -287,7 +290,10 @@ public sealed record AppSettings(
     int? WindowX = null,
     int? WindowY = null,
     int? WindowWidth = null,
-    int? WindowHeight = null)
+    int? WindowHeight = null,
+    bool ExplorerIntegrationEnabled = false,
+    bool WatchFolderEnabled = false,
+    string? WatchFolderPath = null)
 {
     public AppSettings Sanitized() => this with
     {
@@ -295,6 +301,7 @@ public sealed record AppSettings(
         Zoom = UiZoom.Clamp(Zoom),
         WindowWidth = WindowWidth is null ? null : Math.Clamp(WindowWidth.Value, 800, 10000),
         WindowHeight = WindowHeight is null ? null : Math.Clamp(WindowHeight.Value, 600, 10000),
+        WatchFolderPath = string.IsNullOrWhiteSpace(WatchFolderPath) ? null : WatchFolderPath.Trim(),
     };
 }
 
@@ -526,6 +533,194 @@ internal static class PrinterCatalog
 
 public sealed record PrinterHealth(string StatusLabel, int JobCount);
 
+
+internal sealed record IntakeResult(IReadOnlyList<string> Files, int SkippedUnsupported, int SkippedMissing, bool Truncated);
+
+internal static class FileIntake
+{
+    // Folder drops can be huge; cap one intake so a stray drop of a drive root
+    // cannot flood the queue. The status line reports when the cap was hit.
+    internal const int MaxFilesPerIntake = 500;
+
+    // Expands files and folders (recursively) into supported file paths.
+    // Unsupported and missing entries are counted, not silently dropped.
+    public static IntakeResult Collect(IEnumerable<string> paths)
+    {
+        var files = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unsupported = 0;
+        var missing = 0;
+        var truncated = false;
+
+        void Consider(string path)
+        {
+            if (!QueueItem.IsSupported(path)) { unsupported++; return; }
+            if (!seen.Add(path)) return;
+            if (files.Count >= MaxFilesPerIntake) { truncated = true; return; }
+            files.Add(path);
+        }
+
+        foreach (var rawPath in paths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) continue;
+            string path;
+            try { path = System.IO.Path.GetFullPath(rawPath.Trim().Trim('"')); }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException) { missing++; continue; }
+
+            if (File.Exists(path)) { Consider(path); continue; }
+            if (!Directory.Exists(path)) { missing++; continue; }
+
+            // Recursive walk that tolerates unreadable subfolders.
+            var pending = new Stack<string>();
+            pending.Push(path);
+            while (pending.Count > 0)
+            {
+                var directory = pending.Pop();
+                string[] entries;
+                try { entries = Directory.GetFileSystemEntries(directory); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { continue; }
+                Array.Sort(entries, StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in entries)
+                {
+                    if (Directory.Exists(entry)) pending.Push(entry);
+                    else Consider(entry);
+                }
+            }
+        }
+
+        files.Sort(StringComparer.OrdinalIgnoreCase);
+        return new IntakeResult(files, unsupported, missing, truncated);
+    }
+}
+
+internal static class CommandLineArgs
+{
+    // File/folder paths from the command line. Options (starting with -) are
+    // ignored except "--", after which everything is a path. --self-test and
+    // --print-test are handled before this is consulted.
+    public static IReadOnlyList<string> ParsePaths(IEnumerable<string> args)
+    {
+        var paths = new List<string>();
+        var afterTerminator = false;
+        foreach (var arg in args)
+        {
+            if (!afterTerminator && arg == "--") { afterTerminator = true; continue; }
+            if (!afterTerminator && arg.StartsWith("-", StringComparison.Ordinal)) continue;
+            if (!string.IsNullOrWhiteSpace(arg)) paths.Add(arg);
+        }
+        return paths;
+    }
+}
+
+internal enum QueueStatusFilter { All, Pending, Submitted, Error, Missing }
+internal enum QueueSortOrder { QueueOrder, Name, AddedAt, Size }
+
+internal static class QueueView
+{
+    public static IReadOnlyList<QueueItem> Apply(
+        IReadOnlyList<QueueItem> queue, string? query, QueueStatusFilter filter, QueueSortOrder sort)
+    {
+        IEnumerable<QueueItem> items = queue;
+        if (!string.IsNullOrWhiteSpace(query))
+            items = items.Where(item => item.Name.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase));
+        items = filter switch
+        {
+            QueueStatusFilter.Pending => items.Where(item => item.Status == QueueStatus.Pending && !item.IsMissing),
+            QueueStatusFilter.Submitted => items.Where(item => item.Status == QueueStatus.Submitted),
+            QueueStatusFilter.Error => items.Where(item => item.Status == QueueStatus.Error),
+            QueueStatusFilter.Missing => items.Where(item => item.IsMissing && item.Status == QueueStatus.Pending),
+            _ => items,
+        };
+        // LINQ ordering is stable, so ties keep queue order.
+        items = sort switch
+        {
+            QueueSortOrder.Name => items.OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+            QueueSortOrder.AddedAt => items.OrderBy(item => item.AddedAt),
+            QueueSortOrder.Size => items.OrderBy(item => item.FileSize ?? -1),
+            _ => items,
+        };
+        return items.ToList();
+    }
+
+    // After a drag reorder in the list, make the queue follow the view order.
+    // Items not present in the view (filtered out) keep their relative order
+    // after the reordered ones; in practice reorder is only enabled unfiltered.
+    public static void SyncOrder(List<QueueItem> queue, IReadOnlyList<QueueItem> viewOrder)
+    {
+        var inView = viewOrder.ToHashSet();
+        var reordered = viewOrder.Where(queue.Contains)
+            .Concat(queue.Where(item => !inView.Contains(item)))
+            .ToList();
+        queue.Clear();
+        queue.AddRange(reordered);
+    }
+}
+
+internal static class WatchFolder
+{
+    public static bool IsCandidate(string path, string folder)
+    {
+        if (!QueueItem.IsSupported(path)) return false;
+        var fullPath = System.IO.Path.GetFullPath(path);
+        var fullFolder = System.IO.Path.GetFullPath(folder);
+        if (!fullFolder.EndsWith(System.IO.Path.DirectorySeparatorChar))
+            fullFolder += System.IO.Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(fullFolder, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Supported files directly in the folder (not recursive: a watch folder is
+    // a drop box, and recursion would surprise). Sorted for determinism.
+    public static IReadOnlyList<string> Scan(string folder)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(folder)
+                .Where(QueueItem.IsSupported)
+                .Select(System.IO.Path.GetFullPath)
+                .Order(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            return [];
+        }
+    }
+}
+
+// A file still being copied changes size/mtime between scans. Only report it
+// stable after the same signature is observed twice, so half-written files
+// are not queued (and their change warning does not fire immediately).
+internal sealed class StableFileTracker
+{
+    private readonly Dictionary<string, (long Size, DateTime LastWriteUtc, int Observations)> _seen =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public bool Observe(string path)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists) { _seen.Remove(path); return false; }
+        if (_seen.TryGetValue(path, out var previous) &&
+            previous.Size == info.Length && previous.LastWriteUtc == info.LastWriteTimeUtc)
+        {
+            _seen[path] = (info.Length, info.LastWriteTimeUtc, previous.Observations + 1);
+            return previous.Observations + 1 >= 2;
+        }
+        _seen[path] = (info.Length, info.LastWriteTimeUtc, 1);
+        return false;
+    }
+
+    public void Forget(string path) => _seen.Remove(path);
+    public void Clear() => _seen.Clear();
+}
+
+internal static class ShellIntegrationCommand
+{
+    public const string MenuLabel = "Print Queueに追加";
+
+    // Explorer passes the selected path as %1. Quoting keeps spaces intact.
+    public static string Build(string executablePath) => $"\"{executablePath}\" \"%1\"";
+}
+
 internal static class QueueItemSelfTest
 {
     public static void Run()
@@ -558,6 +753,7 @@ internal static class QueueItemSelfTest
 
         TestParallelDispatch();
         TestPersistenceAndUndo();
+        TestIntakeAndView();
         Console.WriteLine("QueueItem self-test passed.");
     }
 
@@ -601,10 +797,11 @@ internal static class QueueItemSelfTest
 
             // Settings round-trip with clamping.
             var settingsPath = System.IO.Path.Combine(directory, "settings.json");
-            SettingsPersistence.Save(new AppSettings("Printer A", true, 9.9, 10, 20, 100, 100), settingsPath);
+            SettingsPersistence.Save(new AppSettings("Printer A", true, 9.9, 10, 20, 100, 100, true, true, "  C:\\Watch  "), settingsPath);
             var settings = SettingsPersistence.Load(settingsPath);
             if (settings.PrinterName != "Printer A" || !settings.PreserveOrder ||
-                settings.Zoom != UiZoom.Maximum || settings.WindowWidth != 800 || settings.WindowHeight != 600)
+                settings.Zoom != UiZoom.Maximum || settings.WindowWidth != 800 || settings.WindowHeight != 600 ||
+                !settings.ExplorerIntegrationEnabled || !settings.WatchFolderEnabled || settings.WatchFolderPath != "C:\\Watch")
                 throw new InvalidOperationException("Settings must round-trip with sane clamping.");
             File.WriteAllText(settingsPath, "{ broken");
             if (SettingsPersistence.Load(settingsPath) != new AppSettings())
@@ -616,6 +813,72 @@ internal static class QueueItemSelfTest
             HistoryLog.Append(historyPath, "after rotation", maxBytes: 32);
             if (!File.Exists($"{historyPath}.1") || !File.ReadAllText(historyPath).Contains("after rotation"))
                 throw new InvalidOperationException("History must rotate at the size limit.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void TestIntakeAndView()
+    {
+        var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"print-queue-intake-{Guid.NewGuid():N}");
+        var nested = System.IO.Path.Combine(directory, "nested");
+        Directory.CreateDirectory(nested);
+        try
+        {
+            var pdf = System.IO.Path.Combine(directory, "b.pdf");
+            var xlsx = System.IO.Path.Combine(nested, "a.xlsx");
+            var text = System.IO.Path.Combine(nested, "notes.txt");
+            File.WriteAllText(pdf, "pdf");
+            File.WriteAllText(xlsx, "xlsx");
+            File.WriteAllText(text, "text");
+
+            // Folder intake recurses, keeps supported files, counts the rest.
+            var intake = FileIntake.Collect([directory, System.IO.Path.Combine(directory, "gone.pdf")]);
+            if (intake.Files.Count != 2 || intake.SkippedUnsupported != 1 || intake.SkippedMissing != 1 || intake.Truncated)
+                throw new InvalidOperationException("Folder intake must recurse and count skipped entries.");
+            // The same file via folder and directly is collected once.
+            if (FileIntake.Collect([directory, pdf]).Files.Count != 2)
+                throw new InvalidOperationException("Intake must deduplicate paths case-insensitively.");
+
+            // Command-line paths: options ignored, "--" ends option parsing.
+            var parsed = CommandLineArgs.ParsePaths(["--unknown", pdf, "--", "-odd-name.pdf"]);
+            if (parsed.Count != 2 || parsed[0] != pdf || parsed[1] != "-odd-name.pdf")
+                throw new InvalidOperationException("Command-line parsing must keep paths and drop options.");
+
+            // Search, filter, sort.
+            var queue = new List<QueueItem> { new(pdf), new(xlsx), new(System.IO.Path.Combine(directory, "missing.pdf")) };
+            if (QueueView.Apply(queue, "A.XLSX", QueueStatusFilter.All, QueueSortOrder.QueueOrder).Count != 1)
+                throw new InvalidOperationException("Name search must be case-insensitive.");
+            if (QueueView.Apply(queue, null, QueueStatusFilter.Missing, QueueSortOrder.QueueOrder).Count != 1)
+                throw new InvalidOperationException("Missing filter must show only missing pending items.");
+            var byName = QueueView.Apply(queue, null, QueueStatusFilter.All, QueueSortOrder.Name);
+            if (byName[0].Name != "a.xlsx" || byName[1].Name != "b.pdf")
+                throw new InvalidOperationException("Name sort must order alphabetically.");
+
+            // Drag reorder syncs the queue to the view order.
+            QueueView.SyncOrder(queue, [queue[2], queue[0], queue[1]]);
+            if (queue[0].Name != "missing.pdf" || queue[1].Name != "b.pdf" || queue[2].Name != "a.xlsx")
+                throw new InvalidOperationException("Reorder must sync queue order to the view.");
+
+            // Watch folder: direct children only, supported only, stable twice.
+            if (!WatchFolder.IsCandidate(pdf, directory) || WatchFolder.IsCandidate(text, directory) ||
+                WatchFolder.IsCandidate(pdf, nested))
+                throw new InvalidOperationException("Watch candidates must be supported files under the folder.");
+            var scanned = WatchFolder.Scan(directory);
+            if (scanned.Count != 1 || scanned[0] != pdf)
+                throw new InvalidOperationException("Watch scan must list supported direct children only.");
+            var tracker = new StableFileTracker();
+            if (tracker.Observe(pdf) || !tracker.Observe(pdf))
+                throw new InvalidOperationException("A file is stable only after two identical observations.");
+            File.AppendAllText(pdf, "more");
+            if (tracker.Observe(pdf))
+                throw new InvalidOperationException("A changed file must restart stability observation.");
+
+            if (ShellIntegrationCommand.Build(@"C:\Program Files\AYP\PrintQueueApp.WinUI.exe") !=
+                "\"C:\\Program Files\\AYP\\PrintQueueApp.WinUI.exe\" \"%1\"")
+                throw new InvalidOperationException("Explorer command must quote the exe path and %1.");
         }
         finally
         {
