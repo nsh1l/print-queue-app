@@ -72,7 +72,7 @@ ZIP `dist\AYP-Print-Queue-win-x64` as the release artifact. `bin/`, `obj/`, and 
 - Restored items do not auto-submit. Preserve stored status, printer, timestamp, file size, and last-write metadata when changing snapshots.
 - Submission checks for missing or changed files before the confirmation dialog; cancellation must leave the queue state unchanged.
 - Preserve the existing `x:Bind`/`INotifyPropertyChanged`-free refresh pattern, multi-select actions, and `AutomationProperties.LiveSetting="Polite"` status notification unless the UI architecture is deliberately changed.
-- Main UI zoom uses the native `ScrollViewer` from 80% to 160%; keep its slider, ± controls, 100% reset, and Ctrl+mouse-wheel behavior synchronized.
+- Main UI zoom uses the native `ScrollViewer` from 80% to 160%; keep its slider, ± controls, 100% reset, and Ctrl+mouse-wheel behavior synchronized. Changing zoom also resizes the window by the same ratio (clamped to the work area) so the UI is not clipped inside a fixed window; maximized/full-screen windows keep their size, and restoring saved zoom/window size at startup must not resize again.
 
 ## Pitfalls
 

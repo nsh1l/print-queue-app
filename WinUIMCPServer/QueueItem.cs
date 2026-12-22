@@ -1093,6 +1093,19 @@ internal static class UiZoom
     internal static double Increase(double value) => Clamp(value + Step);
 
     internal static string Label(double value) => $"{Clamp(value) * 100:0}%";
+
+    // Window size that keeps the same amount of UI visible after a zoom change:
+    // scale by the zoom ratio, then clamp to the minimum size and the work area.
+    internal static (int Width, int Height) ResizedWindowSize(
+        int width, int height, double fromZoom, double toZoom, int maxWidth, int maxHeight)
+    {
+        var ratio = Clamp(toZoom) / Clamp(fromZoom);
+        var newWidth = (int)Math.Round(width * ratio);
+        var newHeight = (int)Math.Round(height * ratio);
+        newWidth = Math.Clamp(newWidth, 800, Math.Max(800, maxWidth));
+        newHeight = Math.Clamp(newHeight, 600, Math.Max(600, maxHeight));
+        return (newWidth, newHeight);
+    }
 }
 
 internal static class UiZoomSelfTest
@@ -1105,5 +1118,13 @@ internal static class UiZoomSelfTest
             throw new InvalidOperationException("UI zoom buttons must respect their limits.");
         if (UiZoom.Label(UiZoom.Default) != "100%")
             throw new InvalidOperationException("UI zoom labels must show the percentage.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.6, 3840, 2160) != (1760, 1216))
+            throw new InvalidOperationException("Zooming in must grow the window by the zoom ratio.");
+        if (UiZoom.ResizedWindowSize(1760, 1216, 1.6, 0.8, 3840, 2160) != (880, 608))
+            throw new InvalidOperationException("Zooming out must shrink the window by the zoom ratio.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.6, 1500, 1000) != (1500, 1000))
+            throw new InvalidOperationException("Zoom resizing must stay inside the work area.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.0, 3840, 2160) != (1100, 760))
+            throw new InvalidOperationException("Unchanged zoom must not resize the window.");
     }
 }

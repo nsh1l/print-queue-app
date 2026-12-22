@@ -24,6 +24,7 @@ public sealed partial class MainWindow : Window
     private AppSettings _settings = new();
     private bool _isSubmitting;
     private bool _isUpdatingZoom;
+    private double _appliedZoom = UiZoom.Default;
     private bool _isLoadingSettings = true;
     private int _lastMissingCount;
     private DateTimeOffset? _scheduledAt;
@@ -36,6 +37,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         _isUpdatingZoom = false;
         UpdateZoomControls(_settings.Zoom);
+        _appliedZoom = UiZoom.Clamp(_settings.Zoom);
         MainScrollViewer.Loaded += (_, _) => SetZoom(_settings.Zoom);
         Title = "AYP Print-Queue";
         var width = _settings.WindowWidth ?? 1100;
@@ -96,14 +98,39 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnMainScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs eventArgs)
-        => UpdateZoomControls(MainScrollViewer.ZoomFactor);
+    {
+        UpdateZoomControls(MainScrollViewer.ZoomFactor);
+        ResizeWindowForZoom(MainScrollViewer.ZoomFactor);
+    }
 
     private void SetZoom(double zoomFactor)
     {
         var target = UiZoom.Clamp(zoomFactor);
         UpdateZoomControls(target);
+        ResizeWindowForZoom(target);
         if (Math.Abs(MainScrollViewer.ZoomFactor - target) > 0.001)
-            MainScrollViewer.ChangeView(null, null, (float)target);
+            MainScrollViewer.ChangeView(0, 0, (float)target);
+    }
+
+    // ScrollViewer zoom alone only scales the content inside a fixed window,
+    // clipping the UI. Grow/shrink the window by the same ratio so the same
+    // amount of UI stays visible. Maximized/full-screen windows are left alone.
+    private void ResizeWindowForZoom(double zoomFactor)
+    {
+        var target = UiZoom.Clamp(zoomFactor);
+        if (Math.Abs(target - _appliedZoom) <= 0.001)
+            return;
+        var fromZoom = _appliedZoom;
+        _appliedZoom = target;
+        if (AppWindow.Presenter is OverlappedPresenter presenter &&
+            presenter.State != OverlappedPresenterState.Restored)
+            return;
+        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        var (width, height) = UiZoom.ResizedWindowSize(
+            AppWindow.Size.Width, AppWindow.Size.Height, fromZoom, target, workArea.Width, workArea.Height);
+        var x = Math.Clamp(AppWindow.Position.X, workArea.X, Math.Max(workArea.X, workArea.X + workArea.Width - width));
+        var y = Math.Clamp(AppWindow.Position.Y, workArea.Y, Math.Max(workArea.Y, workArea.Y + workArea.Height - height));
+        AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
     }
 
     private void UpdateZoomControls(double zoomFactor)
