@@ -32,8 +32,8 @@ public sealed class QueueItem
         }
     }
 
-    public string Path { get; }
-    public string Name { get; }
+    public string Path { get; private set; }
+    public string Name { get; private set; }
     public QueueStatus Status { get; private set; } = QueueStatus.Pending;
     public string Detail { get; private set; } = "待機中";
     public DateTimeOffset? SubmittedAt { get; private set; }
@@ -41,6 +41,45 @@ public sealed class QueueItem
     public long? FileSize { get; private set; }
     public DateTime? LastWriteTimeUtc { get; private set; }
     public DateTimeOffset AddedAt { get; private set; } = DateTimeOffset.Now;
+    public int Copies { get; private set; } = 1;
+    private int? _pageCount;
+    private bool _pageCountChecked;
+
+    // PDF page count, read lazily once. Null when unreadable or not a PDF;
+    // the UI then shows nothing instead of a guessed number.
+    public int? PageCount
+    {
+        get
+        {
+            if (!_pageCountChecked)
+            {
+                _pageCountChecked = true;
+                if (string.Equals(System.IO.Path.GetExtension(Path), ".pdf", StringComparison.OrdinalIgnoreCase))
+                    _pageCount = PdfPageCounter.CountPages(Path);
+            }
+            return _pageCount;
+        }
+    }
+
+    public string MetaLabel
+    {
+        get
+        {
+            var parts = new List<string> { ExtensionLabel };
+            if (PageCount is int pages) parts.Add($"{pages}ページ");
+            if (Copies > 1) parts.Add($"{Copies}部");
+            return string.Join("・", parts);
+        }
+    }
+
+    public void SetCopies(int copies) => Copies = Math.Clamp(copies, 1, 99);
+
+    internal void MarkMoved(string newPath)
+    {
+        Path = System.IO.Path.GetFullPath(newPath);
+        Name = System.IO.Path.GetFileName(Path);
+        Detail = $"{Detail}／{SubmittedFileMover.FolderName}フォルダへ移動済み";
+    }
     public string DirectoryPath => System.IO.Path.GetDirectoryName(Path) ?? string.Empty;
     public string ExtensionLabel => System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant();
     public string AccessibleName => $"{Name}、{Detail}";
@@ -125,7 +164,7 @@ public sealed class QueueItem
 
     public override string ToString() => $"{Name} — {Detail}";
 
-    public QueueItemSnapshot ToSnapshot() => new(Path, Status, Detail, SubmittedAt, PrinterName, FileSize, LastWriteTimeUtc, AddedAt);
+    public QueueItemSnapshot ToSnapshot() => new(Path, Status, Detail, SubmittedAt, PrinterName, FileSize, LastWriteTimeUtc, AddedAt, Copies);
 
     public static QueueItem FromSnapshot(QueueItemSnapshot snapshot)
     {
@@ -137,6 +176,7 @@ public sealed class QueueItem
             PrinterName = snapshot.PrinterName,
         };
         item.AddedAt = snapshot.AddedAt ?? item.AddedAt;
+        item.SetCopies(snapshot.Copies);
         item.FileSize = snapshot.FileSize ?? item.FileSize;
         item.LastWriteTimeUtc = snapshot.LastWriteTimeUtc ?? item.LastWriteTimeUtc;
         return item;
@@ -157,7 +197,8 @@ public sealed record QueueItemSnapshot(
     string? PrinterName,
     long? FileSize = null,
     DateTime? LastWriteTimeUtc = null,
-    DateTimeOffset? AddedAt = null);
+    DateTimeOffset? AddedAt = null,
+    int Copies = 1);
 
 internal static class QueuePersistence
 {
@@ -293,7 +334,10 @@ public sealed record AppSettings(
     int? WindowHeight = null,
     bool ExplorerIntegrationEnabled = false,
     bool WatchFolderEnabled = false,
-    string? WatchFolderPath = null)
+    string? WatchFolderPath = null,
+    IReadOnlyList<RoutingRule>? RoutingRules = null,
+    bool MoveSubmittedToPrintedFolder = false,
+    bool CompletionToastEnabled = true)
 {
     public AppSettings Sanitized() => this with
     {
@@ -302,6 +346,11 @@ public sealed record AppSettings(
         WindowWidth = WindowWidth is null ? null : Math.Clamp(WindowWidth.Value, 800, 10000),
         WindowHeight = WindowHeight is null ? null : Math.Clamp(WindowHeight.Value, 600, 10000),
         WatchFolderPath = string.IsNullOrWhiteSpace(WatchFolderPath) ? null : WatchFolderPath.Trim(),
+        RoutingRules = RoutingRules?
+            .Select(rule => rule.Sanitized())
+            .Where(rule => rule.IsValid)
+            .Take(50)
+            .ToList(),
     };
 }
 
@@ -379,13 +428,28 @@ internal static class QueueBatch
     internal const int MaxParallelSubmissions = 4;
 
     public static Task SubmitAsync(IEnumerable<QueueItem> items, string printerName, bool preserveOrder)
+        => SubmitPlanAsync(items.Select(item => new SubmissionJob(item, printerName)).ToList(), preserveOrder);
+
+    // Copies are repeated printto invocations for the same item, kept
+    // sequential per item; different items still run up to the parallel limit.
+    public static Task SubmitPlanAsync(IReadOnlyList<SubmissionJob> jobs, bool preserveOrder)
         => preserveOrder
             ? Task.Run(() =>
             {
-                foreach (var item in items)
-                    item.SubmitToPrinter(printerName);
+                foreach (var job in jobs)
+                    SubmitCopies(job);
             })
-            : RunAsync(items, item => item.SubmitToPrinter(printerName));
+            : RunAsync(jobs, SubmitCopies);
+
+    private static void SubmitCopies(SubmissionJob job)
+    {
+        for (var copy = 0; copy < job.Copies; copy++)
+        {
+            job.Item.SubmitToPrinter(job.PrinterName);
+            if (job.Item.Status == QueueStatus.Error)
+                break;
+        }
+    }
 
     internal static Task RunAsync<T>(IEnumerable<T> items, Action<T> submit)
         => Task.Run(() => Parallel.ForEach(
@@ -400,9 +464,6 @@ internal static class PrinterCatalog
     private const int ErrorInsufficientBuffer = 122;
     private const uint PrinterEnumLocal = 0x00000002;
     private const uint PrinterEnumConnections = 0x00000004;
-    private const uint PrinterStatusError = 0x00000002;
-    private const uint PrinterStatusPaused = 0x00000001;
-    private const uint PrinterStatusOffline = 0x00000080;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct PrinterInfo4
@@ -516,14 +577,11 @@ internal static class PrinterCatalog
                 if (!GetPrinter(handle, 2, buffer, bytesNeeded, out _))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 var info = Marshal.PtrToStructure<PrinterInfo2>(buffer);
-                var label = info.Status switch
-                {
-                    var status when (status & PrinterStatusOffline) != 0 => "オフライン",
-                    var status when (status & PrinterStatusPaused) != 0 => "一時停止",
-                    var status when (status & PrinterStatusError) != 0 => "エラー",
-                    _ => "利用可能",
-                };
-                return new PrinterHealth(label, checked((int)info.Jobs));
+                return new PrinterHealth(
+                    PrinterStatus.Describe(info.Status),
+                    checked((int)info.Jobs),
+                    info.Status,
+                    PrinterStatus.NeedsAttention(info.Status));
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -531,7 +589,7 @@ internal static class PrinterCatalog
     }
 }
 
-public sealed record PrinterHealth(string StatusLabel, int JobCount);
+public sealed record PrinterHealth(string StatusLabel, int JobCount, uint StatusBits = 0, bool NeedsAttention = false);
 
 
 internal sealed record IntakeResult(IReadOnlyList<string> Files, int SkippedUnsupported, int SkippedMissing, bool Truncated);
@@ -754,6 +812,7 @@ internal static class QueueItemSelfTest
         TestParallelDispatch();
         TestPersistenceAndUndo();
         TestIntakeAndView();
+        TestPrintPlanning();
         Console.WriteLine("QueueItem self-test passed.");
     }
 
@@ -797,11 +856,13 @@ internal static class QueueItemSelfTest
 
             // Settings round-trip with clamping.
             var settingsPath = System.IO.Path.Combine(directory, "settings.json");
-            SettingsPersistence.Save(new AppSettings("Printer A", true, 9.9, 10, 20, 100, 100, true, true, "  C:\\Watch  "), settingsPath);
+            SettingsPersistence.Save(new AppSettings("Printer A", true, 9.9, 10, 20, 100, 100, true, true, "  C:\\Watch  ", [new RoutingRule(" .pdf ", " Printer B "), new RoutingRule("", "")], true, false), settingsPath);
             var settings = SettingsPersistence.Load(settingsPath);
             if (settings.PrinterName != "Printer A" || !settings.PreserveOrder ||
                 settings.Zoom != UiZoom.Maximum || settings.WindowWidth != 800 || settings.WindowHeight != 600 ||
-                !settings.ExplorerIntegrationEnabled || !settings.WatchFolderEnabled || settings.WatchFolderPath != "C:\\Watch")
+                !settings.ExplorerIntegrationEnabled || !settings.WatchFolderEnabled || settings.WatchFolderPath != "C:\\Watch" ||
+                settings.RoutingRules is not { Count: 1 } || settings.RoutingRules[0] != new RoutingRule(".pdf", "Printer B") ||
+                !settings.MoveSubmittedToPrintedFolder || settings.CompletionToastEnabled)
                 throw new InvalidOperationException("Settings must round-trip with sane clamping.");
             File.WriteAllText(settingsPath, "{ broken");
             if (SettingsPersistence.Load(settingsPath) != new AppSettings())
@@ -886,6 +947,107 @@ internal static class QueueItemSelfTest
         }
     }
 
+
+    private static void TestPrintPlanning()
+    {
+        var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"print-queue-plan-{Guid.NewGuid():N}");
+        var sub = System.IO.Path.Combine(directory, "経理");
+        Directory.CreateDirectory(sub);
+        try
+        {
+            var pdfPath = System.IO.Path.Combine(sub, "請求書2026.pdf");
+            var xlsxPath = System.IO.Path.Combine(directory, "集計.xlsx");
+            File.WriteAllBytes(pdfPath, System.Text.Encoding.ASCII.GetBytes(
+                "%PDF-1.4\n1 0 obj<</Type/Pages/Count 2>>endobj\n" +
+                "2 0 obj<</Type/Page/Parent 1 0 R>>endobj\n3 0 obj<</Type /Page /Parent 1 0 R>>endobj\n%%EOF"));
+            File.WriteAllText(xlsxPath, "xlsx");
+            var pdf = new QueueItem(pdfPath);
+            var xlsx = new QueueItem(xlsxPath);
+
+            // Routing: extension, wildcard, folder, contains; first match wins;
+            // disabled and unmatched fall back to the manual selection.
+            var rules = new List<RoutingRule>
+            {
+                new("請求書", "Printer Name", Enabled: false),
+                new(".pdf", "Printer PDF"),
+                new("*集計*", "Printer Excel"),
+            };
+            if (PrinterRouting.Resolve(pdf, rules, "Manual").PrinterName != "Printer PDF" ||
+                PrinterRouting.Resolve(xlsx, rules, "Manual").PrinterName != "Printer Excel" ||
+                PrinterRouting.Resolve(xlsx, [new RoutingRule("経理\\", "Printer Folder")], "Manual").PrinterName != "Manual" ||
+                PrinterRouting.Resolve(pdf, [new RoutingRule("経理\\", "Printer Folder")], "Manual").PrinterName != "Printer Folder" ||
+                PrinterRouting.Resolve(pdf, null, "Manual").PrinterName != "Manual" ||
+                PrinterRouting.Resolve(pdf, [], "Manual").Rule is not null)
+                throw new InvalidOperationException("Routing must resolve by rule shape with manual fallback.");
+            if (!PrinterRouting.WildcardMatch("請求書2026.pdf", "請求書*.pdf") ||
+                PrinterRouting.WildcardMatch("請求書2026.pdf", "領収書*"))
+                throw new InvalidOperationException("Wildcard matching must be case-insensitive and anchored.");
+
+            // Copies clamp and persist through the snapshot.
+            pdf.SetCopies(0);
+            if (pdf.Copies != 1) throw new InvalidOperationException("Copies must clamp to at least 1.");
+            pdf.SetCopies(500);
+            if (pdf.Copies != 99) throw new InvalidOperationException("Copies must clamp to at most 99.");
+            pdf.SetCopies(3);
+            if (QueueItem.FromSnapshot(pdf.ToSnapshot()).Copies != 3)
+                throw new InvalidOperationException("Copies must survive the queue snapshot.");
+            // Old queue.json without Copies reads as 1.
+            var oldJson = "[{\"Path\":\"" + pdfPath.Replace("\\", "\\\\") + "\",\"Status\":0,\"Detail\":\"待機中\",\"SubmittedAt\":null,\"PrinterName\":null}]";
+            var oldPath = System.IO.Path.Combine(directory, "old-queue.json");
+            File.WriteAllText(oldPath, oldJson);
+            if (QueuePersistence.Load(oldPath).Items is not [{ Copies: 1 }])
+                throw new InvalidOperationException("Old queue files without copies must load as 1 copy.");
+
+            // PDF pages: counted, shown in meta, unreadable stays null.
+            if (pdf.PageCount != 2 || !pdf.MetaLabel.Contains("2ページ") || !pdf.MetaLabel.Contains("3部"))
+                throw new InvalidOperationException("PDF page count and copies must show in the meta label.");
+            if (xlsx.PageCount is not null ||
+                PdfPageCounter.CountPages(System.Text.Encoding.ASCII.GetBytes("not a pdf")) is not null ||
+                PdfPageCounter.CountPages(System.Text.Encoding.ASCII.GetBytes("%PDF-1.4 no objects")) is not null)
+                throw new InvalidOperationException("Unreadable PDFs must report no page count.");
+            if (PdfPageCounter.CountPages(System.Text.Encoding.ASCII.GetBytes(
+                    "%PDF-1.4 1 0 obj<</Type /Pages /Count 7>>endobj")) != 7)
+                throw new InvalidOperationException("Pages /Count fallback must be used when no page objects are visible.");
+
+            // Mover: only submitted files move, collisions rename, no re-move.
+            var pending = new QueueItem(xlsxPath);
+            if (SubmittedFileMover.Move(pending) is not null || !File.Exists(xlsxPath))
+                throw new InvalidOperationException("Pending files must not be moved.");
+            var firstCandidate = SubmittedFileMover.PlanDestination(xlsxPath, _ => false);
+            var planned = SubmittedFileMover.PlanDestination(xlsxPath, path => path == firstCandidate);
+            if (!planned.EndsWith("集計 (2).xlsx"))
+                throw new InvalidOperationException("Move destination must avoid collisions by renaming.");
+            var submitted = QueueItem.FromSnapshot(new QueueItemSnapshot(
+                xlsxPath, QueueStatus.Submitted, "送信済み", DateTimeOffset.Now, "Printer Excel"));
+            var moved = SubmittedFileMover.Move(submitted);
+            if (moved is null || File.Exists(xlsxPath) || !File.Exists(moved) ||
+                submitted.Path != moved || !SubmittedFileMover.IsInPrintedFolder(moved) ||
+                SubmittedFileMover.Move(submitted) is not null)
+                throw new InvalidOperationException("Submitted files must move once into the printed folder.");
+
+            // Printer status bits.
+            if (PrinterStatus.Describe(0) != "利用可能" || PrinterStatus.NeedsAttention(0))
+                throw new InvalidOperationException("Idle printer must read as available.");
+            var offlinePaperOut = 0x80u | 0x10u;
+            if (!PrinterStatus.Describe(offlinePaperOut).Contains("オフライン") ||
+                !PrinterStatus.Describe(offlinePaperOut).Contains("用紙切れ") ||
+                !PrinterStatus.NeedsAttention(offlinePaperOut) ||
+                PrinterStatus.NeedsAttention(0x400u))
+                throw new InvalidOperationException("Status bits must describe and flag attention states.");
+
+            // Schedule: next occurrence rolls to tomorrow once passed.
+            var now = new DateTimeOffset(2026, 12, 22, 15, 0, 0, TimeSpan.FromHours(9));
+            if (SchedulePlan.NextOccurrence(new TimeOnly(16, 30), now) != now.AddHours(1.5) ||
+                SchedulePlan.NextOccurrence(new TimeOnly(9, 0), now) != now.AddHours(18) ||
+                !SchedulePlan.IsDue(now, now) || SchedulePlan.IsDue(now.AddMinutes(1), now))
+                throw new InvalidOperationException("Schedule next-occurrence and due checks must hold.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private static void TestParallelDispatch()
     {
         if (QueueBatch.MaxParallelSubmissions <= 1)
@@ -931,6 +1093,19 @@ internal static class UiZoom
     internal static double Increase(double value) => Clamp(value + Step);
 
     internal static string Label(double value) => $"{Clamp(value) * 100:0}%";
+
+    // Window size that keeps the same amount of UI visible after a zoom change:
+    // scale by the zoom ratio, then clamp to the minimum size and the work area.
+    internal static (int Width, int Height) ResizedWindowSize(
+        int width, int height, double fromZoom, double toZoom, int maxWidth, int maxHeight)
+    {
+        var ratio = Clamp(toZoom) / Clamp(fromZoom);
+        var newWidth = (int)Math.Round(width * ratio);
+        var newHeight = (int)Math.Round(height * ratio);
+        newWidth = Math.Clamp(newWidth, 800, Math.Max(800, maxWidth));
+        newHeight = Math.Clamp(newHeight, 600, Math.Max(600, maxHeight));
+        return (newWidth, newHeight);
+    }
 }
 
 internal static class UiZoomSelfTest
@@ -943,5 +1118,13 @@ internal static class UiZoomSelfTest
             throw new InvalidOperationException("UI zoom buttons must respect their limits.");
         if (UiZoom.Label(UiZoom.Default) != "100%")
             throw new InvalidOperationException("UI zoom labels must show the percentage.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.6, 3840, 2160) != (1760, 1216))
+            throw new InvalidOperationException("Zooming in must grow the window by the zoom ratio.");
+        if (UiZoom.ResizedWindowSize(1760, 1216, 1.6, 0.8, 3840, 2160) != (880, 608))
+            throw new InvalidOperationException("Zooming out must shrink the window by the zoom ratio.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.6, 1500, 1000) != (1500, 1000))
+            throw new InvalidOperationException("Zoom resizing must stay inside the work area.");
+        if (UiZoom.ResizedWindowSize(1100, 760, 1.0, 1.0, 3840, 2160) != (1100, 760))
+            throw new InvalidOperationException("Unchanged zoom must not resize the window.");
     }
 }

@@ -24,8 +24,11 @@ public sealed partial class MainWindow : Window
     private AppSettings _settings = new();
     private bool _isSubmitting;
     private bool _isUpdatingZoom;
+    private double _appliedZoom = UiZoom.Default;
     private bool _isLoadingSettings = true;
     private int _lastMissingCount;
+    private DateTimeOffset? _scheduledAt;
+    private DispatcherTimer? _scheduleTimer;
 
     public MainWindow()
     {
@@ -34,6 +37,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         _isUpdatingZoom = false;
         UpdateZoomControls(_settings.Zoom);
+        _appliedZoom = UiZoom.Clamp(_settings.Zoom);
         MainScrollViewer.Loaded += (_, _) => SetZoom(_settings.Zoom);
         Title = "AYP Print-Queue";
         var width = _settings.WindowWidth ?? 1100;
@@ -46,6 +50,8 @@ public sealed partial class MainWindow : Window
         PreserveOrderCheckBox.Checked += (_, _) => SaveSettings();
         PreserveOrderCheckBox.Unchecked += (_, _) => SaveSettings();
         ExplorerIntegrationToggle.IsChecked = _settings.ExplorerIntegrationEnabled;
+        MoveSubmittedToggle.IsChecked = _settings.MoveSubmittedToPrintedFolder;
+        CompletionToastToggle.IsChecked = _settings.CompletionToastEnabled;
         WatchFolderToggle.IsChecked = _settings.WatchFolderEnabled;
         QueueList.ItemsSource = _view;
         Closed += (_, _) =>
@@ -92,14 +98,39 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnMainScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs eventArgs)
-        => UpdateZoomControls(MainScrollViewer.ZoomFactor);
+    {
+        UpdateZoomControls(MainScrollViewer.ZoomFactor);
+        ResizeWindowForZoom(MainScrollViewer.ZoomFactor);
+    }
 
     private void SetZoom(double zoomFactor)
     {
         var target = UiZoom.Clamp(zoomFactor);
         UpdateZoomControls(target);
+        ResizeWindowForZoom(target);
         if (Math.Abs(MainScrollViewer.ZoomFactor - target) > 0.001)
-            MainScrollViewer.ChangeView(null, null, (float)target);
+            MainScrollViewer.ChangeView(0, 0, (float)target);
+    }
+
+    // ScrollViewer zoom alone only scales the content inside a fixed window,
+    // clipping the UI. Grow/shrink the window by the same ratio so the same
+    // amount of UI stays visible. Maximized/full-screen windows are left alone.
+    private void ResizeWindowForZoom(double zoomFactor)
+    {
+        var target = UiZoom.Clamp(zoomFactor);
+        if (Math.Abs(target - _appliedZoom) <= 0.001)
+            return;
+        var fromZoom = _appliedZoom;
+        _appliedZoom = target;
+        if (AppWindow.Presenter is OverlappedPresenter presenter &&
+            presenter.State != OverlappedPresenterState.Restored)
+            return;
+        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        var (width, height) = UiZoom.ResizedWindowSize(
+            AppWindow.Size.Width, AppWindow.Size.Height, fromZoom, target, workArea.Width, workArea.Height);
+        var x = Math.Clamp(AppWindow.Position.X, workArea.X, Math.Max(workArea.X, workArea.X + workArea.Width - width));
+        var y = Math.Clamp(AppWindow.Position.Y, workArea.Y, Math.Max(workArea.Y, workArea.Y + workArea.Height - height));
+        AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
     }
 
     private void UpdateZoomControls(double zoomFactor)
@@ -327,6 +358,7 @@ public sealed partial class MainWindow : Window
     {
         var selected = QueueList.SelectedItems.Cast<QueueItem>().ToList();
         RemoveButton.IsEnabled = !_isSubmitting && selected.Count > 0;
+        CopiesButton.IsEnabled = !_isSubmitting && selected.Count > 0;
         MoveUpButton.IsEnabled = !_isSubmitting && IsPlainQueueView && selected.Count == 1 && _queue.IndexOf(selected[0]) > 0;
         MoveDownButton.IsEnabled = !_isSubmitting && IsPlainQueueView && selected.Count == 1 && _queue.IndexOf(selected[0]) < _queue.Count - 1;
         if (!_isSubmitting) UpdateSelectionButtons();
@@ -397,7 +429,8 @@ public sealed partial class MainWindow : Window
     private IReadOnlyList<QueueItem> SelectedItems(Func<QueueItem, bool> predicate)
         => QueueList.SelectedItems.Cast<QueueItem>().Where(predicate).ToList();
 
-    private async Task SubmitBatchAsync(IReadOnlyList<QueueItem> items, string action, bool resetErrors = false)
+    private async Task SubmitBatchAsync(
+        IReadOnlyList<QueueItem> items, string action, bool resetErrors = false, bool skipConfirmation = false)
     {
         if (PrinterComboBox.SelectedItem is not string printerName)
         {
@@ -405,19 +438,52 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (items.Count == 0) return;
-        if (!await ConfirmChangedFilesAsync(items)) return;
-
-        var dialog = new ContentDialog
+        if (skipConfirmation)
         {
-            Title = $"{items.Count}件を{action}しますか？",
-            Content = $"送信先: {printerName}\n\n{string.Join("\n", items.Select(item => $"・{item.Name}"))}\n\n「送信済み」はWindowsへ要求を渡した状態です。",
-            PrimaryButtonText = action,
-            CloseButtonText = "キャンセル",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = Root.XamlRoot,
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        if (!await ConfirmChangedFilesAsync(items)) return;
+            // A scheduled run must not pop a dialog nobody is watching:
+            // changed/missing files abort the whole batch instead.
+            var warnings = items.Select(item => item.GetFileChangeWarning()).Count(warning => warning is not null);
+            if (warnings > 0)
+            {
+                SetStatus($"予約送信を中止しました（状態に問題のあるファイル{warnings}件）");
+                RecordHistory($"予約送信中止: 警告{warnings}件");
+                ShowCompletionToast(0, warnings);
+                return;
+            }
+        }
+        else if (!await ConfirmChangedFilesAsync(items)) return;
+
+        var jobs = items
+            .Select(item => new SubmissionJob(item, PrinterRouting.Resolve(item, _settings.RoutingRules, printerName).PrinterName))
+            .ToList();
+        if (!skipConfirmation)
+        {
+            var lines = jobs.Select(job =>
+                $"・{job.Item.Name} → {job.PrinterName}" +
+                (job.Copies > 1 ? $" ×{job.Copies}部" : string.Empty) +
+                (job.Item.PageCount is int pages ? $"（{pages}ページ）" : string.Empty));
+            var totalPages = jobs.Sum(job => (job.Item.PageCount ?? 0) * job.Copies);
+            var warnings = jobs.Select(job => job.PrinterName).Distinct(StringComparer.CurrentCultureIgnoreCase)
+                .Select(name => (Name: name, Health: TryGetHealth(name)))
+                .Where(entry => entry.Health is { NeedsAttention: true })
+                .Select(entry => $"⚠ {entry.Name}: {entry.Health!.StatusLabel}（そのまま送信もできます）")
+                .ToList();
+            var dialog = new ContentDialog
+            {
+                Title = $"{items.Count}件を{action}しますか？",
+                Content = string.Join("\n", lines) +
+                    (totalPages > 0 ? $"\n\nPDF合計 {totalPages}ページ（部数込み）" : string.Empty) +
+                    (warnings.Count > 0 ? "\n\n" + string.Join("\n", warnings) : string.Empty) +
+                    (_settings.MoveSubmittedToPrintedFolder ? "\n\n送信できたファイルは「印刷済み」フォルダへ移動します。" : string.Empty) +
+                    "\n\n「送信済み」はWindowsへ要求を渡した状態です。",
+                PrimaryButtonText = action,
+                CloseButtonText = "キャンセル",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = Root.XamlRoot,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if (!await ConfirmChangedFilesAsync(items)) return;
+        }
 
         if (resetErrors)
             foreach (var item in items)
@@ -425,11 +491,34 @@ public sealed partial class MainWindow : Window
 
         _isSubmitting = true;
         SetControlsEnabled(false);
-        SetStatus($"{items.Count}件を{printerName}へ{action}中");
+        SetStatus($"{items.Count}件を{action}中");
         try
         {
-            await QueueBatch.SubmitAsync(items, printerName, PreserveOrderCheckBox.IsChecked == true);
-            RecordHistory($"{action}: {items.Count}件 → {printerName}");
+            await QueueBatch.SubmitPlanAsync(jobs, PreserveOrderCheckBox.IsChecked == true);
+            var submitted = jobs.Where(job => job.Item.Status == QueueStatus.Submitted).ToList();
+            var failed = jobs.Count - submitted.Count;
+            foreach (var job in submitted)
+                RecordHistory($"{action}: {job.Item.Name} → {job.PrinterName}" +
+                    (job.Copies > 1 ? $" ×{job.Copies}部" : string.Empty));
+            if (_settings.MoveSubmittedToPrintedFolder)
+            {
+                foreach (var job in submitted)
+                {
+                    try
+                    {
+                        if (SubmittedFileMover.Move(job.Item) is { } moved)
+                            RecordHistory($"印刷済みへ移動: {moved}");
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        RecordHistory($"移動失敗: {job.Item.Path}（{exception.Message}）");
+                    }
+                }
+            }
+            SetStatus(failed == 0
+                ? $"{submitted.Count}件を送信しました（物理印刷は未確認）"
+                : $"{submitted.Count}件送信、{failed}件エラー");
+            ShowCompletionToast(submitted.Count, failed);
         }
         catch (Exception exception) { SetStatus($"印刷送信に失敗しました: {exception.Message}"); }
         finally
@@ -439,6 +528,231 @@ public sealed partial class MainWindow : Window
             SaveQueue();
             RefreshQueue();
         }
+    }
+
+    private static PrinterHealth? TryGetHealth(string printerName)
+    {
+        try { return PrinterCatalog.GetHealth(printerName); }
+        catch (Exception) { return null; }
+    }
+
+    private void ShowCompletionToast(int submitted, int failed)
+    {
+        if (!_settings.CompletionToastEnabled) return;
+        try
+        {
+            var manager = Microsoft.Windows.AppNotifications.AppNotificationManager.Default;
+            manager.Register();
+            var notification = new Microsoft.Windows.AppNotifications.Builder.AppNotificationBuilder()
+                .AddText("AYP Print-Queue")
+                .AddText(failed == 0
+                    ? $"{submitted}件をプリンターへ送信しました（物理印刷は未確認）"
+                    : $"{submitted}件送信、{failed}件エラーでした")
+                .BuildNotification();
+            manager.Show(notification);
+        }
+        catch (Exception)
+        {
+            // Toast is best-effort (unpackaged registration can be unavailable);
+            // the status line already reported the result.
+        }
+    }
+
+    private void OnMoveSubmittedClick(object sender, RoutedEventArgs eventArgs)
+    {
+        _settings = _settings with { MoveSubmittedToPrintedFolder = MoveSubmittedToggle.IsChecked == true };
+        SaveSettings();
+        SetStatus(_settings.MoveSubmittedToPrintedFolder
+            ? "送信できたファイルを「印刷済み」フォルダへ移動します"
+            : "送信後の移動をOFFにしました");
+    }
+
+    private void OnCompletionToastClick(object sender, RoutedEventArgs eventArgs)
+    {
+        _settings = _settings with { CompletionToastEnabled = CompletionToastToggle.IsChecked == true };
+        SaveSettings();
+    }
+
+    private async void OnCopiesClick(object sender, RoutedEventArgs eventArgs)
+    {
+        var selected = QueueList.SelectedItems.Cast<QueueItem>().ToList();
+        if (selected.Count == 0) return;
+        var numberBox = new NumberBox
+        {
+            Header = "部数（1〜99）",
+            Minimum = 1,
+            Maximum = 99,
+            Value = selected[0].Copies,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+        };
+        var dialog = new ContentDialog
+        {
+            Title = $"選択{selected.Count}件の部数",
+            Content = numberBox,
+            PrimaryButtonText = "設定",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Root.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var copies = (int)Math.Round(double.IsNaN(numberBox.Value) ? 1 : numberBox.Value);
+        foreach (var item in selected)
+            item.SetCopies(copies);
+        RecordHistory($"部数設定: {selected.Count}件を{copies}部");
+        RefreshQueue($"選択{selected.Count}件を{copies}部にしました");
+    }
+
+    private async void OnRoutingRulesClick(object sender, RoutedEventArgs eventArgs)
+    {
+        var rules = (_settings.RoutingRules ?? []).ToList();
+        var list = new ListView { Height = 180, SelectionMode = ListViewSelectionMode.Single };
+        void RefreshList()
+        {
+            list.ItemsSource = rules
+                .Select(rule => $"{(rule.Enabled ? "" : "（無効）")}{rule.Match} → {rule.PrinterName}")
+                .ToList();
+        }
+        RefreshList();
+        var matchBox = new TextBox
+        {
+            Header = "条件（.pdf / *請求書* / フォルダ名の一部 / ファイル名の一部）",
+            PlaceholderText = ".pdf",
+        };
+        var printerBox = new ComboBox
+        {
+            Header = "送信先プリンター",
+            ItemsSource = PrinterComboBox.ItemsSource,
+            SelectedItem = PrinterComboBox.SelectedItem,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var enabledBox = new CheckBox { Content = "有効", IsChecked = true };
+        var addButton = new Button { Content = "ルールを追加" };
+        addButton.Click += (_, _) =>
+        {
+            if (printerBox.SelectedItem is not string printer || string.IsNullOrWhiteSpace(matchBox.Text)) return;
+            rules.Add(new RoutingRule(matchBox.Text.Trim(), printer, enabledBox.IsChecked == true));
+            matchBox.Text = string.Empty;
+            RefreshList();
+        };
+        var deleteButton = new Button { Content = "選択ルールを削除" };
+        deleteButton.Click += (_, _) =>
+        {
+            if (list.SelectedIndex >= 0 && list.SelectedIndex < rules.Count)
+            {
+                rules.RemoveAt(list.SelectedIndex);
+                RefreshList();
+            }
+        };
+        var toggleButton = new Button { Content = "選択ルールの有効/無効" };
+        toggleButton.Click += (_, _) =>
+        {
+            if (list.SelectedIndex >= 0 && list.SelectedIndex < rules.Count)
+            {
+                rules[list.SelectedIndex] = rules[list.SelectedIndex] with { Enabled = !rules[list.SelectedIndex].Enabled };
+                RefreshList();
+            }
+        };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "上から順に判定し、最初に一致したルールのプリンターへ送ります。一致しなければ選択中プリンターです。",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(list);
+        panel.Children.Add(matchBox);
+        panel.Children.Add(printerBox);
+        panel.Children.Add(enabledBox);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(addButton);
+        buttons.Children.Add(toggleButton);
+        buttons.Children.Add(deleteButton);
+        panel.Children.Add(buttons);
+        var dialog = new ContentDialog
+        {
+            Title = "振り分けルール",
+            Content = panel,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Root.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        _settings = _settings with { RoutingRules = rules };
+        SaveSettings();
+        RecordHistory($"振り分けルール保存: {rules.Count}件");
+        SetStatus($"振り分けルールを{rules.Count}件保存しました");
+    }
+
+    private async void OnScheduleClick(object sender, RoutedEventArgs eventArgs)
+    {
+        if (_scheduledAt is { } existing)
+        {
+            var cancelDialog = new ContentDialog
+            {
+                Title = "予約送信",
+                Content = $"{existing:yyyy/MM/dd HH:mm} に待機中ファイルを送信する予約があります。取り消しますか？",
+                PrimaryButtonText = "予約を取り消す",
+                CloseButtonText = "そのまま",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot,
+            };
+            if (await cancelDialog.ShowAsync() == ContentDialogResult.Primary)
+                CancelSchedule("予約送信を取り消しました");
+            return;
+        }
+        var timePicker = new TimePicker { Header = "送信時刻", ClockIdentifier = "24HourClock" };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(timePicker);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "予約はアプリ起動中のみ有効です。時刻になると待機中ファイルを、振り分けルールと部数どおりに確認なしで送信します。",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var dialog = new ContentDialog
+        {
+            Title = "予約送信",
+            Content = panel,
+            PrimaryButtonText = "予約する",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Root.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var time = TimeOnly.FromTimeSpan(timePicker.Time);
+        _scheduledAt = SchedulePlan.NextOccurrence(time, DateTimeOffset.Now);
+        _scheduleTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        _scheduleTimer.Tick -= OnScheduleTick;
+        _scheduleTimer.Tick += OnScheduleTick;
+        _scheduleTimer.Start();
+        ScheduleButton.Label = $"予約 {_scheduledAt:HH:mm}";
+        RecordHistory($"予約送信: {_scheduledAt:yyyy/MM/dd HH:mm}");
+        SetStatus($"{_scheduledAt:yyyy/MM/dd HH:mm} に予約送信します（アプリ起動中のみ有効）");
+    }
+
+    private void CancelSchedule(string message)
+    {
+        _scheduledAt = null;
+        _scheduleTimer?.Stop();
+        ScheduleButton.Label = "予約送信";
+        RecordHistory(message);
+        SetStatus(message);
+    }
+
+    private async void OnScheduleTick(object? sender, object eventArgs)
+    {
+        if (_scheduledAt is not { } scheduled || !SchedulePlan.IsDue(scheduled, DateTimeOffset.Now))
+            return;
+        _scheduledAt = null;
+        _scheduleTimer?.Stop();
+        ScheduleButton.Label = "予約送信";
+        var pending = _queue.Where(item => item.Status == QueueStatus.Pending).ToList();
+        if (pending.Count == 0)
+        {
+            SetStatus("予約時刻になりましたが、待機中ファイルがありません");
+            return;
+        }
+        RecordHistory($"予約送信を実行: {pending.Count}件");
+        await SubmitBatchAsync(pending, "予約送信", skipConfirmation: true);
     }
 
     private async Task<bool> ConfirmChangedFilesAsync(IReadOnlyList<QueueItem> items)
@@ -513,7 +827,10 @@ public sealed partial class MainWindow : Window
             WindowHeight: AppWindow.Size.Height,
             ExplorerIntegrationEnabled: _settings.ExplorerIntegrationEnabled,
             WatchFolderEnabled: _settings.WatchFolderEnabled,
-            WatchFolderPath: _settings.WatchFolderPath);
+            WatchFolderPath: _settings.WatchFolderPath,
+            RoutingRules: _settings.RoutingRules,
+            MoveSubmittedToPrintedFolder: _settings.MoveSubmittedToPrintedFolder,
+            CompletionToastEnabled: _settings.CompletionToastEnabled);
         try { SettingsPersistence.Save(_settings); }
         catch (IOException) { /* Settings are a convenience; never block printing. */ }
         catch (UnauthorizedAccessException) { /* Settings are a convenience; never block printing. */ }
